@@ -1,5 +1,7 @@
 # wazuh5-migrate
 
+[![tests](https://github.com/thor54321111/hades-wazuh-migrate/actions/workflows/tests.yml/badge.svg)](https://github.com/thor54321111/hades-wazuh-migrate/actions/workflows/tests.yml)
+
 Wazuh 5.0 moved rule evaluation out of the manager and into the indexer, and it
 switched rules from XML to Sigma-format YAML. A Wazuh 4.x manager loaded
 `/var/ossec/etc/rules/*.xml` and matched every event against it. Wazuh 5.0 does
@@ -315,13 +317,25 @@ exit status is 1 when anything is outstanding.
 Wazuh ships `wazuh-migrate.sh` with `export` and `import` commands for the
 migration, and the import converts custom rules, decoders and CDB lists. It
 works on a running 4.x deployment: the export needs the manager stopped, and the
-result is an encrypted bundle you import into 5.0. The ruleset conversion inside
-it is a separate tool (`rmig`) with its own states and its own report.
+result is an encrypted bundle you import into 5.0. The import converts the ruleset
+as its own step, writes its own conversion reports under
+`/root/wazuh-migrate/import/reports/`, and can leave converted rules switched off
+until you turn them on.
 
 This tool exists for the part before that: a conversion you can run on a laptop
 or in CI, on a directory, with a report you can read in a pull request. The
 output is not a Wazuh import bundle, and it does not decide anything about
 agents, settings or history.
+
+Wazuh's own guide for the whole migration:
+<https://documentation.wazuh.com/current/migration-guide/index.html>.
+
+## Who built this
+
+Mohamed Ahmed - SOC analyst, building detection and SIEM tooling.
+[LinkedIn](https://www.linkedin.com/in/mohamed-ahmed-768566452).
+
+Not affiliated with Wazuh, Inc. Wazuh is a trademark of Wazuh, Inc.
 
 ## License
 
