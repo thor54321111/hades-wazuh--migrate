@@ -440,19 +440,18 @@ class RuleConverter:
         return pattern
 
     def _inline_group(
-        self, pattern: str, problems: List[str], notes: List[str], label: str
+        self, pattern: str, problems: List[str], label: str
     ) -> Optional[Tuple[str, str]]:
         """Return ``(pattern, modifier)`` with a leading ``(?i)`` turned into ``re|i``.
 
         5.x refuses any inline group that starts with ``(?``, so ``(?i)`` has to
-        become the ``i`` flag and anything else has to be rewritten by hand.
+        become the ``i`` flag and anything else has to be rewritten by hand. The
+        caller reports the flag only when it writes a ``re`` key: a pattern that
+        ends up as ``contains`` does not need it, because a plain value already
+        matches whatever its case.
         """
 
         if pattern.startswith("(?i)"):
-            notes.append(
-                "the inline (?i) group in the %s pattern was replaced by the re|i flag, which 5.x "
-                "accepts" % label
-            )
             return pattern[4:], "re|i"
         if "(?" in pattern:
             problems.append(
@@ -486,7 +485,7 @@ class RuleConverter:
         pattern = self._osregex_pattern(text, problems, notes, "4.x <regex>")
         if pattern is None:
             return []
-        flagged = self._inline_group(pattern, problems, notes, "4.x <regex>")
+        flagged = self._inline_group(pattern, problems, "4.x <regex>")
         if flagged is None:
             return []
         pattern, modifier = flagged
@@ -496,6 +495,11 @@ class RuleConverter:
                 "message|contains" % text
             )
             return [Cond("message|contains", pattern, negate)]
+        if modifier != "re":
+            notes.append(
+                "the inline (?i) group in the 4.x <regex> pattern was replaced by the re|i flag, "
+                "which 5.x accepts"
+            )
         notes.append(
             "4.x <regex> ran on the raw log with OS_Regex; it became message|%s, so check the "
             "pattern with logtest" % modifier
@@ -556,10 +560,15 @@ class RuleConverter:
             if translated is None:
                 return None
             pattern = translated
-        flagged = self._inline_group(pattern, problems, notes, label)
+        flagged = self._inline_group(pattern, problems, label)
         if flagged is None:
             return None
         pattern, modifier = flagged
+        if modifier != "re":
+            notes.append(
+                "the inline (?i) group in the %s pattern was replaced by the re|i flag, which 5.x "
+                "accepts" % label
+            )
         return Cond("%s|%s" % (target, modifier), pattern, negate)
 
     def _node_for(

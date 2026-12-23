@@ -436,5 +436,47 @@ class ReviewFixTest(unittest.TestCase):
         self.assertIn("cannot hang off a standard decoder", self.stock_report)
 
 
+class RegexEdgeCaseTest(unittest.TestCase):
+    """The corners of the OS_Regex to PCRE2 translation."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = tempfile.mkdtemp(prefix="wazuh5-migrate-regex-")
+        cls.proc = run("--rules", os.path.join(FIXTURES, "regex"), "--out", cls.out)
+        with open(os.path.join(cls.out, "migration-report.json"), encoding="utf-8") as handle:
+            cls.data = json.load(handle)
+        with open(os.path.join(cls.out, "rules", "edge_cases.yaml"), encoding="utf-8") as handle:
+            cls.yaml = handle.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.out, ignore_errors=True)
+
+    def _result(self, ident):
+        for item in self.data["results"]:
+            if item["id"] == ident:
+                return item
+        raise AssertionError("%s is not in the report" % ident)
+
+    def test_a_case_insensitive_literal_needs_no_regex_at_all(self):
+        rule = self._result("500001")
+        self.assertEqual(rule["status"], "converted")
+        self.assertIn("message|contains:", self.yaml)
+        self.assertNotIn("(?i)", self.yaml)
+        self.assertNotIn("re|i", self.yaml)
+        self.assertFalse(any("re|i" in note for note in rule["notes"]))
+
+    def test_a_pattern_of_only_empty_alternatives_needs_work(self):
+        rule = self._result("500002")
+        self.assertEqual(rule["status"], "needs_manual_work")
+        self.assertTrue(any("only empty alternatives" in reason for reason in rule["reasons"]))
+
+    def test_osregex_escaped_dots_become_pcre2_wildcards(self):
+        rule = self._result("500003")
+        self.assertEqual(rule["status"], "converted")
+        # "\." is any character in OS_Regex, so the backslash has to go.
+        self.assertIn("source.ip|re: '^10.0.0.\\d+$'", self.yaml)
+
+
 if __name__ == "__main__":
     unittest.main()

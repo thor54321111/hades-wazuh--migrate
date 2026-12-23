@@ -1,0 +1,23 @@
+<!-- Edge cases of the OS_Regex to PCRE2 translation. -->
+<group name="edge,">
+  <!-- A case-insensitive pattern next to a case-sensitive one: neither needs a
+       `re` key once the (?i) is gone, and `contains` already ignores case. -->
+  <rule id="500001" level="5">
+    <regex>(?i)foo bar</regex>
+    <regex>Case sensitive thing</regex>
+    <description>Mixed case flags.</description>
+  </rule>
+
+  <!-- Nothing but empty alternatives: in PCRE2 that matches every value. -->
+  <rule id="500002" level="5">
+    <regex>|</regex>
+    <description>Only an empty alternative.</description>
+  </rule>
+
+  <!-- OS_Regex: "\\." is any character and "." is a literal dot, the opposite
+       of PCRE2, so the escaped dots have to lose their backslash. -->
+  <rule id="500003" level="5">
+    <field name="srcip" type="osregex">^10\.0\.0\.\d+$</field>
+    <description>OS_Regex field with escaped dots.</description>
+  </rule>
+</group>
