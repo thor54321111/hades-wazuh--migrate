@@ -1,0 +1,393 @@
+"""Convert Wazuh 4.x XML decoders to Wazuh 5.0 engine decoders.
+
+The 5.x decoder is a YAML asset of an integration, and its format is different
+in kind, not only in syntax: 4.x used regex capture groups in ``<order>``
+order, 5.x uses logpar expressions (``parse|message``) that name the field each
+group lands in.  Only the regular expressions that map cleanly onto logpar are
+converted; anything else is reported so a human can rewrite it, because a
+silently mangled decoder loses events without any error.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import uuid
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from . import fieldmap, xmlread
+from .model import CONVERTED, NEEDS_WORK, UNSUPPORTED, Result
+
+#: Capture groups that map onto a logpar field without guessing.
+SIMPLE_GROUPS = {
+    r"\S+",
+    r"\s+",
+    r"\d+",
+    r"\w+",
+    r"[0-9]+",
+    r"[^ ]+",
+    r".+",
+    r".*",
+    r".*?",
+}
+
+#: 4.x decoder features with no usable 5.x equivalent.
+HARD_UNSUPPORTED = {
+    "plugin_decoder": "plugin decoders do not exist in 5.x; parse JSON with the parse_json helper",
+    "fts": "first-time-seen was stateful and is removed in 5.x",
+    "ftscomment": "first-time-seen was stateful and is removed in 5.x",
+    "var": "multi-line accumulation is stateful and is removed in 5.x",
+}
+
+#: 4.x decoder settings that only need a note, because 5.x has no such option but
+#: nothing is lost in the conversion.
+NOTES_ONLY = {
+    "json_null_field": "JSON null handling is not configurable in 5.x; JSON types are kept as they are",
+    "json_array_structure": "JSON array handling is not configurable in 5.x; JSON types are kept as they are",
+    "use_own_name": "every 5.x asset has its own name, so there is nothing to opt into",
+}
+
+_REGEX_META = set("\\^$.[]()*+?{}|")
+
+
+@dataclass
+class Decoder4x:
+    name: str
+    children: List[Tuple[str, Dict[str, str], str]] = field(default_factory=list)
+    source: str = ""
+    line: int = 0
+
+    def first(self, tag: str) -> Optional[str]:
+        for child_tag, _attrib, text in self.children:
+            if child_tag == tag and text:
+                return text
+        return None
+
+    def texts(self, tag: str) -> List[str]:
+        return [text for child_tag, _attrib, text in self.children if child_tag == tag and text]
+
+    def attribs(self, tag: str) -> List[Dict[str, str]]:
+        return [attrib for child_tag, attrib, _text in self.children if child_tag == tag]
+
+
+def find_line(text: str, name: str) -> int:
+    pattern = re.compile(r"<decoder\b[^>]*\bname\s*=\s*[\"']%s[\"']" % re.escape(name))
+    match = pattern.search(text)
+    if not match:
+        return 0
+    return text.count("\n", 0, match.start()) + 1
+
+
+def parse_decoder_file(path: str, relative: str) -> List[Decoder4x]:
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        raw = handle.read()
+    root = xmlread.parse(raw, relative)
+
+    decoders: List[Decoder4x] = []
+
+    def walk(element) -> None:
+        for child in element:
+            if child.tag == "decoder":
+                name = (child.get("name") or "").strip()
+                decoder = Decoder4x(name=name, source=relative, line=find_line(raw, name))
+                for part in child:
+                    decoder.children.append((part.tag, dict(part.attrib), (part.text or "").strip()))
+                decoders.append(decoder)
+            else:
+                walk(child)
+
+    walk(root)
+    return decoders
+
+
+def load_decoders(directory: str) -> Tuple[List[Decoder4x], List[Tuple[str, str]]]:
+    """Read every ``*.xml`` under ``directory``; also return the files that failed."""
+
+    decoders: List[Decoder4x] = []
+    errors: List[Tuple[str, str]] = []
+    for current, _dirs, files in os.walk(directory):
+        for name in sorted(files):
+            if not name.lower().endswith(".xml"):
+                continue
+            path = os.path.join(current, name)
+            relative = os.path.relpath(path, directory)
+            try:
+                decoders.extend(parse_decoder_file(path, relative))
+            except (ValueError, OSError) as error:
+                errors.append((relative, str(error)))
+    return decoders, errors
+
+
+def _tokenize_regex(pattern: str) -> Optional[List[Tuple[str, str]]]:
+    """Split a simple regex into ("literal", text) and ("group", inner) tokens.
+
+    Returns None when the pattern uses a construct that logpar cannot express.
+    """
+
+    tokens: List[Tuple[str, str]] = []
+    literal: List[str] = []
+    index = 0
+    length = len(pattern)
+    while index < length:
+        char = pattern[index]
+        if char == "\\":
+            if index + 1 >= length:
+                return None
+            literal.append(pattern[index : index + 2])
+            index += 2
+            continue
+        if char == "(":
+            depth = 1
+            cursor = index + 1
+            while cursor < length and depth:
+                if pattern[cursor] == "\\":
+                    cursor += 2
+                    continue
+                if pattern[cursor] == "(":
+                    depth += 1
+                elif pattern[cursor] == ")":
+                    depth -= 1
+                cursor += 1
+            if depth:
+                return None
+            inner = pattern[index + 1 : cursor - 1]
+            if inner.startswith("?:"):
+                inner = inner[2:]
+            elif inner.startswith("?"):
+                return None
+            if literal:
+                tokens.append(("literal", "".join(literal)))
+                literal = []
+            tokens.append(("group", inner))
+            index = cursor
+            continue
+        if char in "[]":
+            cursor = index + 1
+            while cursor < length:
+                if pattern[cursor] == "\\":
+                    cursor += 2
+                    continue
+                if pattern[cursor] == "]":
+                    break
+                cursor += 1
+            if cursor >= length:
+                return None
+            literal.append(pattern[index : cursor + 1])
+            index = cursor + 1
+            continue
+        if char in "*+?{|":
+            return None
+        if char == "^" and index == 0:
+            index += 1
+            continue
+        if char == "$" and index == length - 1:
+            index += 1
+            continue
+        if char == ".":
+            # A bare dot is a wildcard; only accept it as part of a group.
+            return None
+        literal.append(char)
+        index += 1
+    if literal:
+        tokens.append(("literal", "".join(literal)))
+    return tokens
+
+
+def _logpar_literal(text: str) -> Optional[str]:
+    """A literal is safe in logpar when it has no logpar metacharacters."""
+
+    if any(char in text for char in "<>?()"):
+        return None
+    return text.replace("\\", "")
+
+
+class DecoderConverter:
+    def __init__(self, decoders: List[Decoder4x], stable_ids: bool = True) -> None:
+        self.decoders = decoders
+        self.stable_ids = stable_ids
+        self.names = {decoder.name for decoder in decoders}
+
+    def _uuid(self, decoder: Decoder4x) -> str:
+        if self.stable_ids:
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, "hades-wazuh-migrate:decoder:%s:%s" % (decoder.source, decoder.name)))
+        return str(uuid.uuid4())
+
+    def convert(self, decoder: Decoder4x) -> Result:
+        problems: List[str] = []
+        notes: List[str] = []
+
+        for tag, _attrib, _text in decoder.children:
+            if tag in HARD_UNSUPPORTED:
+                problems.append(HARD_UNSUPPORTED[tag])
+            elif tag in NOTES_ONLY:
+                notes.append(NOTES_ONLY[tag])
+        if any(tag in HARD_UNSUPPORTED for tag, _attrib, _text in decoder.children):
+            return Result(
+                kind="decoder",
+                source=decoder.source,
+                line=decoder.line,
+                ident=decoder.name or "(unnamed)",
+                title=decoder.name or "(unnamed decoder)",
+                status=UNSUPPORTED,
+                reasons=problems,
+                notes=notes,
+            )
+
+        name = decoder.name
+        if not name:
+            return Result(
+                kind="decoder",
+                source=decoder.source,
+                line=decoder.line,
+                ident="(unnamed)",
+                title="(unnamed decoder)",
+                status=UNSUPPORTED,
+                reasons=["<decoder> without a name attribute"],
+            )
+
+        document: Dict[str, object] = {
+            "name": "decoder/%s/0" % name,
+            "id": self._uuid(decoder),
+            "enabled": True,
+            "metadata": {
+                "title": name,
+                "description": "Migrated from Wazuh 4.x decoder %s (%s)" % (name, decoder.source),
+                "author": "migrated by wazuh5-migrate",
+                "compatibility": ["Wazuh 5.0"],
+            },
+        }
+
+        parents = decoder.texts("parent")
+        if parents:
+            document["parents"] = ["decoder/%s/0" % parent for parent in parents]
+            for parent in parents:
+                if parent not in self.names:
+                    notes.append(
+                        "parent decoder %r is not in the scanned directories (stock decoder); "
+                        "check that its 5.x name matches decoder/%s/0" % (parent, parent)
+                    )
+
+        program_name = decoder.first("program_name")
+        if program_name:
+            document["check"] = "$process.name == '%s'" % program_name.replace("'", "")
+
+        parse_lines: List[str] = []
+        prematch = decoder.first("prematch")
+        prefix = ""
+        if prematch:
+            cleaned = prematch[1:] if prematch.startswith("^") else prematch
+            cleaned = cleaned.replace("\\", "")
+            if any(char in cleaned for char in "<>?()[]|*+."):
+                problems.append(
+                    "prematch %r uses regex syntax; write it as a literal at the start of the "
+                    "parse expression or as a check by hand" % prematch
+                )
+            else:
+                prefix = cleaned
+
+        regex = decoder.first("regex")
+        order = decoder.first("order")
+        if regex:
+            tokens = _tokenize_regex(regex)
+            fields = [part for part in re.split(r"[,\s]+", (order or "").strip()) if part]
+            if tokens is None:
+                problems.append(
+                    "regex %r uses constructs logpar cannot express (alternation, quantifiers or a bare dot); "
+                    "rewrite it as a parse expression by hand" % regex
+                )
+            else:
+                groups = [inner for kind, inner in tokens if kind == "group"]
+                if not groups:
+                    problems.append(
+                        "regex %r has no capture group, so it extracts nothing; decide what the decoder should set" % regex
+                    )
+                elif len(groups) != len(fields):
+                    problems.append(
+                        "regex has %d capture group(s) but <order> names %d field(s); fix the pairing by hand"
+                        % (len(groups), len(fields))
+                    )
+                else:
+                    expression = self._expression(tokens, fields, notes, problems)
+                    if expression is not None:
+                        parse_lines.append(prefix + expression if prefix else expression)
+        elif order:
+            problems.append("<order> without <regex>: the extraction has to be written by hand")
+
+        if parse_lines:
+            document["parse|message"] = parse_lines
+        elif not problems:
+            notes.append(
+                "the decoder only sets a check; add a parse|message expression if it should extract fields"
+            )
+
+        normalize = self._normalize(decoder)
+        if normalize:
+            document["normalize"] = normalize
+
+        if decoder.first("type"):
+            notes.append(
+                "type %r dropped: 5.x decoders have no type; classify the event with event.category "
+                "and let the integration's category pick the index" % decoder.first("type")
+            )
+
+        status = NEEDS_WORK if problems else CONVERTED
+        if status == NEEDS_WORK:
+            document["enabled"] = False
+        return Result(
+            kind="decoder",
+            source=decoder.source,
+            line=decoder.line,
+            ident=name,
+            title=name,
+            status=status,
+            reasons=problems,
+            notes=notes,
+            document=document,
+        )
+
+    def _expression(
+        self,
+        tokens: List[Tuple[str, str]],
+        fields: List[str],
+        notes: List[str],
+        problems: List[str],
+    ) -> Optional[str]:
+        parts: List[str] = []
+        field_index = 0
+        for kind, value in tokens:
+            if kind == "literal":
+                literal = _logpar_literal(value)
+                if literal is None:
+                    problems.append(
+                        "literal %r contains a logpar metacharacter (<, >, ?, ( or )); write the "
+                        "expression by hand" % value
+                    )
+                    return None
+                parts.append(literal)
+                continue
+            inner = value.strip()
+            if inner not in SIMPLE_GROUPS:
+                problems.append(
+                    "capture group (%s) is not one of the plain groups this tool maps to a field; "
+                    "rewrite it as a logpar field by hand" % value
+                )
+                return None
+            name = fields[field_index]
+            field_index += 1
+            target = fieldmap.DECODER_FIELD_MAP.get(name)
+            if target is None:
+                target = "_%s" % name
+                notes.append(
+                    "decoder field %r has no WCS path; it became the temporary field %r, which the "
+                    "Engine drops before enrichment" % (name, target)
+                )
+            parts.append("<%s>" % target)
+        return "".join(part for part in parts if part)
+
+    @staticmethod
+    def _normalize(decoder: Decoder4x) -> List[dict]:
+        """Static assignments from <order> defaults are not in 4.x, so only a
+        literal <regex> tail is carried over; nothing is invented here."""
+
+        return []

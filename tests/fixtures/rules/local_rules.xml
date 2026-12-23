@@ -1,0 +1,64 @@
+<group name="sshd,authentication,">
+  <rule id="100101" level="10">
+    <if_sid>100100</if_sid>
+    <match>invalid user</match>
+    <description>SSH: Attempt to login using a non-existent user.</description>
+    <mitre>
+      <id>T1110</id>
+    </mitre>
+    <group>authentication_failed,pci_dss_10.2.4,gdpr_IV_35.7.d,</group>
+  </rule>
+
+  <rule id="100102" level="6">
+    <if_sid>100100</if_sid>
+    <field name="srcip" negate="yes">10.0.0.0/8</field>
+    <regex>Failed password</regex>
+    <description>SSH: Failed password from outside the office range.</description>
+  </rule>
+
+  <rule id="100103" level="12">
+    <if_sid>100100</if_sid>
+    <field name="office365.Operation" type="pcre2">ComplianceDLP.*</field>
+    <description>Office365: DLP policy hit.</description>
+  </rule>
+
+  <rule id="100104" level="10" frequency="8" timeframe="120">
+    <if_matched_sid>100101</if_matched_sid>
+    <description>SSH: Multiple login attempts with non-existent users.</description>
+  </rule>
+
+  <rule id="100105" level="5">
+    <if_group>authentication_failed</if_group>
+    <description>Authentication failure seen by a custom rule.</description>
+  </rule>
+
+  <rule id="100106" level="3">
+    <if_sid>100101</if_sid>
+    <srcip>203.0.113.5</srcip>
+    <description>SSH: Non-existent user from a known bad address.</description>
+  </rule>
+
+  <rule id="100107" level="7">
+    <list field="srcip" lookup="match_key">etc/lists/blacklist</list>
+    <description>IP on the blacklist.</description>
+  </rule>
+
+  <rule id="100108" level="2">
+    <program_name>myapp</program_name>
+    <match>started|stopped</match>
+    <description>Myapp service state change.</description>
+  </rule>
+
+  <rule id="100109" level="14">
+    <if_sid>100100</if_sid>
+    <weekday>weekends</weekday>
+    <description>SSH activity at the weekend.</description>
+  </rule>
+
+  <rule id="100110" level="8">
+    <if_sid>100100</if_sid>
+    <match>denied</match>
+    <field name="custom.thing">blocked</field>
+    <description>SSH: Denied access reported by a custom decoder field.</description>
+  </rule>
+</group>

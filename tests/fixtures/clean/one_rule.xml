@@ -1,0 +1,7 @@
+<group name="app,">
+  <rule id="300001" level="7">
+    <program_name>myapp</program_name>
+    <match>disk full</match>
+    <description>Myapp: disk is full.</description>
+  </rule>
+</group>

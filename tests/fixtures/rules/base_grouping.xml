@@ -1,0 +1,6 @@
+<group name="sshd,">
+  <rule id="100100" level="0">
+    <decoded_as>sshd</decoded_as>
+    <description>sshd grouping rule.</description>
+  </rule>
+</group>

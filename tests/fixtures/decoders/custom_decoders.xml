@@ -1,0 +1,17 @@
+<decoder name="myapp">
+  <program_name>myapp</program_name>
+  <prematch>^user=</prematch>
+  <regex>(\S+) action=(\S+) from (\S+)$</regex>
+  <order>user, action, srcip</order>
+</decoder>
+
+<decoder name="myapp-child">
+  <parent>myapp</parent>
+  <regex>(create|delete) object (\S+)</regex>
+  <order>action, id</order>
+</decoder>
+
+<decoder name="json-alerts">
+  <program_name>json-alerts</program_name>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>

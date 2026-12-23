@@ -1,0 +1,739 @@
+"""Convert Wazuh 4.x XML rules to Wazuh 5.0 Sigma-format YAML.
+
+The conversion follows Wazuh's migration guide step by step:
+
+* severity: the numeric 4.x level is mapped to the 5.x keyword with the
+  guide's own table;
+* chaining: ``if_sid`` / ``if_group`` are flattened into one self-contained
+  rule, because 5.x rules cannot chain;
+* correlation (``frequency``, ``timeframe``, ``same_*``, ``if_matched_*``) has
+  no 5.x equivalent and is reported for manual work;
+* grouping rules (level 0 or ``noalert``) are dropped, since in 5.x the
+  integration replaces the binding they existed to provide.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import uuid
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+from . import fieldmap, xmlread
+from .model import CONVERTED, DROPPED, NEEDS_WORK, UNSUPPORTED, Result
+
+#: 4.x numeric level -> 5.x keyword (migration guide, "Map severity levels").
+LEVEL_KEYWORDS = (
+    (3, "informational"),
+    (6, "low"),
+    (9, "medium"),
+    (13, "high"),
+    (16, "critical"),
+)
+
+#: 4.x level below which Wazuh 4.x raised no alert by default.
+QUIET_LEVEL = 3
+
+#: Elements that express correlation, which 5.x has no rule-level equivalent for.
+CORRELATION_ELEMENTS = {
+    "if_matched_sid": "correlation (if_matched_sid) has no 5.x rule equivalent",
+    "if_matched_group": "correlation (if_matched_group) has no 5.x rule equivalent",
+    "if_matched_regex": "correlation (if_matched_regex) has no 5.x rule equivalent",
+    "if_fts": "first-time-seen logic has no 5.x equivalent",
+    "global_frequency": "global frequency counting has no 5.x equivalent",
+}
+CORRELATION_PREFIXES = ("same_", "different_")
+
+#: Elements whose only purpose is a condition 5.x cannot express: the rule has
+#: nothing left to convert, so nothing is written for it.
+HARD_UNSUPPORTED = {
+    "list": "CDB list lookups are not evaluated at rule level in 5.x; move the list to a KVDB used by the decoder",
+    "check_diff": "check_diff has no 5.x equivalent",
+}
+
+#: Time-based conditions: the rule still detects something, so it is converted
+#: without the condition and reported for manual work.
+TIME_CONDITIONS = {
+    "time": "time-of-day conditions have no 5.x equivalent and were dropped",
+    "weekday": "weekday conditions have no 5.x equivalent and were dropped",
+}
+
+#: Kept for callers that want the whole set.
+NO_EQUIVALENT = dict(HARD_UNSUPPORTED, **TIME_CONDITIONS)
+
+#: Elements whose content is metadata rather than detection.
+METADATA_ELEMENTS = {
+    "description",
+    "group",
+    "mitre",
+    "info",
+    "options",
+    "var",
+    "category",
+    "decoded_as",
+}
+
+#: 4.x elements compared against a decoded field, and the detection key they use.
+SIMPLE_FIELD_ELEMENTS = (
+    "srcip",
+    "dstip",
+    "srcport",
+    "dstport",
+    "protocol",
+    "user",
+    "srcuser",
+    "dstuser",
+    "system_name",
+    "hostname",
+    "program_name",
+    "action",
+    "status",
+    "id",
+    "url",
+    "data",
+    "extra_data",
+    "location",
+    "srcgeoip",
+    "dstgeoip",
+)
+
+_REGEX_META = re.compile(r"[\\^$.\[\]()*+?{}|]")
+
+
+@dataclass
+class Cond:
+    """One field condition inside a Sigma selection."""
+
+    key: str
+    value: object
+    negate: bool = False
+
+
+@dataclass
+class Rule4x:
+    sid: str
+    level: int
+    attrs: Dict[str, str]
+    children: List[Tuple[str, Dict[str, str], str]] = field(default_factory=list)
+    groups: List[str] = field(default_factory=list)
+    source: str = ""
+    line: int = 0
+
+    def texts(self, tag: str) -> List[str]:
+        return [text for child_tag, _attrib, text in self.children if child_tag == tag and text]
+
+    def first(self, tag: str) -> Optional[str]:
+        values = self.texts(tag)
+        return values[0] if values else None
+
+    def attribs(self, tag: str) -> List[Dict[str, str]]:
+        return [attrib for child_tag, attrib, _text in self.children if child_tag == tag]
+
+    @property
+    def is_grouping(self) -> bool:
+        """True for a rule that existed only to be a parent (dropped in 5.x)."""
+
+        if self.level == 0:
+            return True
+        noalert = self.attrs.get("noalert", "0").strip().lower()
+        return noalert in {"1", "yes", "true"}
+
+    @property
+    def description(self) -> str:
+        return self.first("description") or ""
+
+    @property
+    def title(self) -> str:
+        text = self.description.strip() or "Migrated 4.x rule %s" % self.sid
+        return text
+
+
+def level_keyword(level: int) -> str:
+    for ceiling, keyword in LEVEL_KEYWORDS:
+        if level <= ceiling:
+            return keyword
+    return "critical"
+
+
+def find_line(text: str, sid: str, start: int = 0) -> int:
+    """Line number of ``<rule id="sid"`` so the report can point at the source."""
+
+    pattern = re.compile(r"<rule\b[^>]*\bid\s*=\s*[\"']%s[\"']" % re.escape(sid))
+    match = pattern.search(text, start)
+    if not match:
+        return 0
+    return text.count("\n", 0, match.start()) + 1
+
+
+def _split_list(value: str) -> List[str]:
+    return [part for part in re.split(r"[,\s]+", value.strip()) if part]
+
+
+def parse_rule_file(path: str, relative: str) -> List[Rule4x]:
+    """Read every ``<rule>`` in one XML file, with its enclosing groups."""
+
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        raw = handle.read()
+    root = xmlread.parse(raw, relative)
+
+    rules: List[Rule4x] = []
+
+    def walk(element, groups: List[str]) -> None:
+        tag = element.tag
+        if tag == "group":
+            name = element.get("name", "")
+            extra = [part for part in _split_list(name)]
+            walk_children(element, groups + extra)
+            return
+        if tag == "rule":
+            attrs = dict(element.attrib)
+            try:
+                level = int(attrs.get("level", "0"))
+            except ValueError:
+                level = 0
+            rule = Rule4x(
+                sid=attrs.get("id", "").strip(),
+                level=level,
+                attrs=attrs,
+                groups=list(groups),
+                source=relative,
+                line=find_line(raw, attrs.get("id", "").strip()),
+            )
+            for child in element:
+                text = (child.text or "").strip()
+                rule.children.append((child.tag, dict(child.attrib), text))
+                # One level of nesting, so <mitre><id>T1110</id></mitre> keeps its ids.
+                for grandchild in child:
+                    rule.children.append(
+                        ("%s.%s" % (child.tag, grandchild.tag), dict(grandchild.attrib), (grandchild.text or "").strip())
+                    )
+            rules.append(rule)
+            return
+        walk_children(element, groups)
+
+    def walk_children(element, groups: List[str]) -> None:
+        for child in element:
+            walk(child, groups)
+
+    walk(root, [])
+    return rules
+
+
+def load_rules(directory: str) -> Tuple[List[Rule4x], List[Tuple[str, str]]]:
+    """Read every ``*.xml`` under ``directory``.
+
+    Returns the rules and the files that could not be read, as
+    ``(relative path, message)``. A file that cannot be parsed is reported
+    rather than skipped, because skipping it would quietly drop its rules from
+    the migration.
+    """
+
+    rules: List[Rule4x] = []
+    errors: List[Tuple[str, str]] = []
+    for current, _dirs, files in os.walk(directory):
+        for name in sorted(files):
+            if not name.lower().endswith(".xml"):
+                continue
+            path = os.path.join(current, name)
+            relative = os.path.relpath(path, directory)
+            try:
+                rules.extend(parse_rule_file(path, relative))
+            except (ValueError, OSError) as error:
+                errors.append((relative, str(error)))
+    return rules, errors
+
+
+class RuleConverter:
+    """Convert one rule set."""
+
+    def __init__(
+        self,
+        rules: List[Rule4x],
+        integration: str,
+        field_map: Optional[Dict[str, str]] = None,
+        stable_ids: bool = True,
+    ) -> None:
+        self.rules = rules
+        self.integration = integration
+        self.field_map = field_map or dict(fieldmap.RULE_FIELD_MAP)
+        self.stable_ids = stable_ids
+        self.by_sid: Dict[str, Rule4x] = {}
+        self.by_group: Dict[str, List[Rule4x]] = {}
+        for rule in rules:
+            self.by_sid.setdefault(rule.sid, rule)
+            for group in rule.groups:
+                self.by_group.setdefault(group, []).append(rule)
+
+    # -- detection building ------------------------------------------------
+
+    def _own_conditions(
+        self, rule: Rule4x, problems: List[str], notes: List[str]
+    ) -> List[Cond]:
+        conditions: List[Cond] = []
+        for tag, attrib, text in rule.children:
+            if tag in ("match", "regex"):
+                conditions.extend(self._text_condition(tag, attrib, text, notes))
+            elif tag == "field":
+                condition = self._decoded_field(attrib, text, problems, notes)
+                if condition is not None:
+                    conditions.append(condition)
+            elif tag in SIMPLE_FIELD_ELEMENTS:
+                conditions.extend(self._named_condition(tag, attrib, text, problems))
+        return conditions
+
+    def _text_condition(
+        self, tag: str, attrib: Dict[str, str], text: str, notes: List[str]
+    ) -> List[Cond]:
+        negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
+        if tag == "regex":
+            notes.append(
+                "4.x <regex> ran on the raw log with OS_Regex; the rule now uses "
+                "message|re, so check the pattern with logtest"
+            )
+            return [Cond("message|re", text, negate)]
+        notes.append(
+            "4.x <match> ignored case and searched the raw log; message|contains is "
+            "case-sensitive and matches the decoded text, so check it with logtest"
+        )
+        alternatives = [part for part in text.split("|") if part.strip()]
+        value: object = alternatives if len(alternatives) > 1 else text
+        return [Cond("message|contains", value, negate)]
+
+    def _named_condition(
+        self, tag: str, attrib: Dict[str, str], text: str, problems: List[str]
+    ) -> List[Cond]:
+        target = self.field_map.get(tag)
+        if not target:
+            problems.append("4.x element <%s> has no WCS mapping in this tool" % tag)
+            return []
+        negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
+        values = [part for part in text.split(",") if part.strip()] or [text]
+        if tag in ("srcip", "dstip"):
+            if any("/" in value for value in values):
+                return [Cond(target + "|cidr", values if len(values) > 1 else values[0], negate)]
+            return [Cond(target, values if len(values) > 1 else values[0], negate)]
+        if len(values) > 1:
+            return [Cond(target, values, negate)]
+        return [Cond(target, text, negate)]
+
+    def _decoded_field(
+        self, attrib: Dict[str, str], text: str, problems: List[str], notes: List[str]
+    ) -> Optional[Cond]:
+        name = (attrib.get("name") or "").strip()
+        if not name:
+            problems.append("<field> without a name attribute")
+            return None
+        negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
+        if name in fieldmap.NOT_SEARCHABLE:
+            problems.append(
+                "field %r exists in the WCS but is not searchable, so a condition on it never matches" % name
+            )
+            return None
+        target = self.field_map.get(name)
+        if target is None and name in fieldmap.KNOWN_WCS_PATHS:
+            target = name
+        if target is None:
+            problems.append(
+                "field name %r is a decoder field with no WCS path known to this tool; "
+                "find its path with logtest and add it with --field-map" % name
+            )
+            return None
+        kind = (attrib.get("type") or "osregex").strip().lower()
+        if name in ("srcip", "dstip") and "/" in text:
+            key = target + "|cidr"
+        elif kind == "pcre2":
+            key = target + "|re"
+        elif kind == "osmatch":
+            key = target + "|contains"
+            notes.append(
+                "field %r used 4.x osmatch, which ignored case; contains does not" % name
+            )
+        else:
+            key = target + "|re"
+        return Cond(key, text, negate)
+
+    def _node_for(
+        self, rule: Rule4x, stack: Tuple[str, ...] = (), depth: int = 0
+    ) -> Tuple[Tuple, List[str], List[str]]:
+        """Return (condition tree, problems, notes) for one rule."""
+
+        problems: List[str] = []
+        notes: List[str] = []
+        if depth > 20:
+            return ("true",), ["if_sid chain deeper than 20 rules; flatten it by hand"], notes
+        if rule.sid in stack:
+            return ("true",), ["circular if_sid chain through rule %s" % rule.sid], notes
+
+        for tag, _attrib, _text in rule.children:
+            if tag in CORRELATION_ELEMENTS:
+                problems.append(CORRELATION_ELEMENTS[tag])
+            elif tag.startswith(CORRELATION_PREFIXES):
+                problems.append(
+                    "correlation (%s) has no 5.x rule equivalent; count the findings with an Alerting monitor" % tag
+                )
+            elif tag in TIME_CONDITIONS:
+                problems.append(TIME_CONDITIONS[tag])
+            elif tag in HARD_UNSUPPORTED:
+                problems.append(HARD_UNSUPPORTED[tag])
+
+        own = self._own_conditions(rule, problems, notes)
+        parts: List[Tuple] = []
+        if own:
+            # A negated condition becomes its own selection, excluded with "not".
+            pairs: List[Tuple[Dict[str, object], bool]] = []
+            positive = [condition for condition in own if not condition.negate]
+            if positive:
+                pairs.append((self._selection(positive), False))
+            for condition in own:
+                if condition.negate:
+                    pairs.append((self._selection([condition]), True))
+            parts.append(("leaf", pairs))
+
+        branches: List[Tuple] = []
+
+        for sid in self._parent_ids(rule):
+            parent = self.by_sid.get(sid)
+            if parent is None:
+                notes.append(
+                    "parent rule %s is not in the scanned directories (stock rule); the "
+                    "integration binding replaces it, so its conditions were not merged" % sid
+                )
+                continue
+            node, parent_problems, parent_notes = self._node_for(parent, stack + (rule.sid,), depth + 1)
+            problems.extend("parent rule %s: %s" % (sid, text) for text in parent_problems)
+            notes.extend("parent rule %s: %s" % (sid, text) for text in parent_notes)
+            if node[0] != "true":
+                branches.append(node)
+
+        for group in self._group_ids(rule):
+            members = [member for member in self.by_group.get(group, []) if member.sid != rule.sid]
+            if not members:
+                problems.append(
+                    "if_group %r is not defined by any rule in the scanned directories; "
+                    "5.x has no group chaining, so write its condition by hand" % group
+                )
+                continue
+            for member in members:
+                if member.is_grouping:
+                    continue
+                node, member_problems, member_notes = self._node_for(
+                    member, stack + (rule.sid,), depth + 1
+                )
+                problems.extend(
+                    "rule %s in group %r: %s" % (member.sid, group, text) for text in member_problems
+                )
+                notes.extend(
+                    "rule %s in group %r: %s" % (member.sid, group, text) for text in member_notes
+                )
+                if node[0] != "true":
+                    branches.append(node)
+
+        if rule.first("if_level"):
+            problems.append("if_level has no 5.x equivalent; the rule must name its own conditions")
+
+        if branches:
+            parts.append(branches[0] if len(branches) == 1 else ("or", branches))
+        if not parts:
+            return ("true",), problems, notes
+        if len(parts) == 1:
+            return parts[0], problems, notes
+        return ("and", parts), problems, notes
+
+    def _parent_ids(self, rule: Rule4x) -> List[str]:
+        ids: List[str] = []
+        for value in rule.texts("if_sid"):
+            ids.extend(_split_list(value))
+        return ids
+
+    def _group_ids(self, rule: Rule4x) -> List[str]:
+        names: List[str] = []
+        for value in rule.texts("if_group"):
+            names.extend(_split_list(value))
+        return names
+
+    @staticmethod
+    def _selection(conditions: List[Cond]) -> Dict[str, object]:
+        """Fold conditions into one selection map, keeping duplicate keys apart."""
+
+        selection: Dict[str, object] = {}
+        for condition in conditions:
+            if condition.key in selection:
+                existing = selection[condition.key]
+                merged = list(existing) if isinstance(existing, list) else [existing]
+                if isinstance(condition.value, list):
+                    merged.extend(condition.value)
+                else:
+                    merged.append(condition.value)
+                selection[condition.key] = merged
+            else:
+                selection[condition.key] = condition.value
+        return selection
+
+    # -- rendering ---------------------------------------------------------
+
+    def render(self, node: Tuple) -> Tuple[Dict[str, dict], str]:
+        selections: Dict[str, dict] = {}
+        used: Dict[Tuple[str, bool], str] = {}
+        counters = {"selection": 0, "filter": 0}
+
+        def add(selection: Dict[str, object], negate: bool) -> str:
+            marker = (repr(sorted((key, repr(value)) for key, value in selection.items())), negate)
+            if marker in used:
+                return used[marker]
+            base = "filter" if negate else "selection"
+            counters[base] += 1
+            name = base if counters[base] == 1 else "%s_%d" % (base, counters[base])
+            selections[name] = selection
+            used[marker] = name
+            return name
+
+        def walk(current: Tuple) -> str:
+            kind = current[0]
+            if kind == "leaf":
+                parts = []
+                for selection, negate in current[1]:
+                    name = add(selection, negate)
+                    parts.append("not " + name if negate else name)
+                return " and ".join(parts) if parts else ""
+            if kind == "and":
+                rendered = [walk(child) for child in current[1]]
+                rendered = [text for text in rendered if text]
+                return " and ".join(rendered)
+            if kind == "or":
+                rendered = [walk(child) for child in current[1]]
+                rendered = [text for text in rendered if text]
+                if len(rendered) == 1:
+                    return rendered[0]
+                return "(" + " or ".join(rendered) + ")"
+            return ""
+
+        condition = walk(node)
+        if condition.startswith("(") and condition.endswith(")"):
+            condition = condition[1:-1]
+        return selections, condition
+
+    def _bind_integration(self, node: Tuple, selections: Dict[str, dict]) -> Optional[str]:
+        """Add wazuh.integration.name to the first positive selection.
+
+        Only safe when every branch of the condition must hold; under an
+        ``or`` the binding would narrow the rule to one branch.
+        """
+
+        if node[0] == "or":
+            return None
+        for name, selection in selections.items():
+            if name.startswith("selection"):
+                selection["wazuh.integration.name"] = self.integration
+                return name
+        return None
+
+    def _rule_uuid(self, rule: Rule4x) -> str:
+        if self.stable_ids:
+            return str(uuid.uuid5(uuid.NAMESPACE_URL, "hades-wazuh-migrate:%s:%s" % (rule.source, rule.sid)))
+        return str(uuid.uuid4())
+
+    def _compliance(self, rule: Rule4x, notes: List[str]) -> Dict[str, List[str]]:
+        compliance: Dict[str, List[str]] = {}
+        for tag in self._group_tags(rule):
+            for prefix, key in fieldmap.COMPLIANCE_PREFIXES:
+                if not tag.startswith(prefix):
+                    continue
+                value = tag[len(prefix):]
+                if key is None:
+                    notes.append(
+                        "compliance tag %r has no 5.x framework key; it was left out" % tag
+                    )
+                    break
+                if key == "gdpr":
+                    value = re.sub(r"^(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)_", "", value)
+                if value:
+                    compliance.setdefault(key, [])
+                    if value not in compliance[key]:
+                        compliance[key].append(value)
+                break
+        return compliance
+
+    @staticmethod
+    def _group_tags(rule: Rule4x) -> List[str]:
+        tags: List[str] = []
+        for group in rule.groups:
+            if group and group not in tags:
+                tags.append(group)
+        for value in rule.texts("group"):
+            for tag in _split_list(value):
+                if tag and tag not in tags:
+                    tags.append(tag)
+        return tags
+
+    def _mitre(self, rule: Rule4x, notes: List[str]) -> Optional[Dict[str, dict]]:
+        ids: List[str] = []
+        for tag in ("mitre.id", "mitre"):
+            for value in rule.texts(tag):
+                for item in _split_list(value):
+                    if item and item not in ids:
+                        ids.append(item)
+        if not ids:
+            return None
+        techniques = [value for value in ids if "." not in value]
+        subtechniques = [value for value in ids if "." in value]
+        block: Dict[str, dict] = {}
+        if techniques:
+            block["technique"] = {"id": techniques}
+        if subtechniques:
+            block["subtechnique"] = {"id": subtechniques}
+        notes.append(
+            "MITRE technique ids were kept without tactic or names: 4.x carried technique ids only, "
+            "and 5.x wants the parent tactic too (add tactic.id/name if you need it in findings)"
+        )
+        return block
+
+    # -- public ------------------------------------------------------------
+
+    def convert(self, rule: Rule4x) -> Result:
+        notes: List[str] = []
+        problems: List[str] = []
+
+        if rule.is_grouping:
+            return Result(
+                kind="rule",
+                source=rule.source,
+                line=rule.line,
+                ident=rule.sid,
+                title=rule.title,
+                status=DROPPED,
+                reasons=[
+                    "grouping rule (level %d%s): 5.x rules cannot chain, so it is not migrated; "
+                    "its conditions are merged into the rules that name it"
+                    % (rule.level, ", noalert" if "noalert" in rule.attrs else "")
+                ],
+            )
+
+        node, chain_problems, chain_notes = self._node_for(rule)
+        problems.extend(chain_problems)
+        notes.extend(chain_notes)
+
+        blocking = [
+            HARD_UNSUPPORTED[tag] for tag, _attrib, _text in rule.children if tag in HARD_UNSUPPORTED
+        ]
+        if blocking:
+            return Result(
+                kind="rule",
+                source=rule.source,
+                line=rule.line,
+                ident=rule.sid,
+                title=rule.title,
+                status=UNSUPPORTED,
+                reasons=blocking,
+                notes=notes,
+            )
+
+        if rule.level < QUIET_LEVEL:
+            notes.append(
+                "4.x level %d raised no alert by default (log_alert_level 3); in 5.x the rule "
+                "is %s and a detector only reports what it is configured to report"
+                % (rule.level, level_keyword(rule.level))
+            )
+        if rule.attrs.get("ignore"):
+            notes.append(
+                "ignore=%s dropped: 5.x has no per-rule flood suppression, so the rule fires on "
+                "every matching event" % rule.attrs["ignore"]
+            )
+        if rule.attrs.get("maxsize"):
+            notes.append(
+                "maxsize=%s dropped: 5.x has no per-rule event size filter" % rule.attrs["maxsize"]
+            )
+        if rule.attrs.get("overwrite", "").lower() == "yes":
+            notes.append(
+                "overwrite=yes dropped: 5.x rules are independent documents and stock content "
+                "cannot be overwritten"
+            )
+        if "$(" in rule.description:
+            notes.append(
+                "the description uses $(field) placeholders; 5.x interpolates {{ field.path }} only "
+                "in metadata.title and only for WCS fields"
+            )
+        if rule.first("decoded_as"):
+            notes.append(
+                "decoded_as %r is replaced by the integration binding (logsource.product = %r)"
+                % (rule.first("decoded_as"), self.integration)
+            )
+        if rule.first("options"):
+            notes.append(
+                "options (%s) are configured outside the rule in 5.x" % rule.first("options")
+            )
+
+        selections, condition = self.render(node)
+        if not condition:
+            return Result(
+                kind="rule",
+                source=rule.source,
+                line=rule.line,
+                ident=rule.sid,
+                title=rule.title,
+                status=NEEDS_WORK if problems else UNSUPPORTED,
+                reasons=problems
+                + [
+                    "no detection condition is left after conversion, so the rule cannot become a "
+                    "self-contained 5.x rule until the conditions above are written by hand"
+                ],
+                notes=notes,
+            )
+
+        if self._bind_integration(node, selections) is None:
+            notes.append(
+                "wazuh.integration.name was not added because the condition is an or-branch; "
+                "add it to each selection that belongs to this integration"
+            )
+
+        description = rule.description.strip() or rule.title
+        document: Dict[str, object] = {
+            "id": self._rule_uuid(rule),
+            "enabled": not problems,
+            "status": "experimental",
+            "level": level_keyword(rule.level),
+            "metadata": {
+                "title": rule.title,
+                "author": "migrated by wazuh5-migrate",
+                "description": description,
+                "references": ["Migrated from Wazuh 4.x rule %s (%s)" % (rule.sid, rule.source)],
+            },
+            "logsource": {"product": self.integration},
+            "detection": dict({"condition": condition}, **selections),
+        }
+        category = rule.first("category")
+        if category:
+            document["logsource"]["category"] = category
+        service = rule.first("program_name") or rule.first("decoded_as")
+        if service:
+            document["logsource"]["service"] = service
+
+        mitre = self._mitre(rule, notes)
+        if mitre:
+            document["mitre"] = mitre
+        compliance = self._compliance(rule, notes)
+        if compliance:
+            document["compliance"] = compliance
+        tags = [
+            tag
+            for tag in self._group_tags(rule)
+            if not any(tag.startswith(prefix) for prefix, _key in fieldmap.COMPLIANCE_PREFIXES)
+        ]
+        if tags:
+            document["tags"] = tags
+
+        if problems:
+            status = NEEDS_WORK
+        else:
+            status = CONVERTED
+        return Result(
+            kind="rule",
+            source=rule.source,
+            line=rule.line,
+            ident=rule.sid,
+            title=rule.title,
+            status=status,
+            reasons=problems,
+            notes=notes,
+            document=document,
+        )
