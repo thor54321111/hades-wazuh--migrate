@@ -1,0 +1,5 @@
+<decoder name="kv">
+  <program_name>kv</program_name>
+  <regex>(\S+) (\S+) (\S+)</regex>
+  <order>myfield, srcip, action</order>
+</decoder>

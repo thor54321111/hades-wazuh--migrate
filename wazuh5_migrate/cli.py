@@ -6,13 +6,14 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 from typing import Dict, List, Optional
 
 from . import TARGET_RELEASE, __version__
-from .decoders import DecoderConverter, load_decoders
+from .decoders import DecoderConverter, load_decoders, root_decoder
 from .fieldmap import load_field_map
-from .model import UNSUPPORTED, Result
+from .model import CONVERTED, UNSUPPORTED, Result
 from .report import build_json, build_markdown
 from .rules import RuleConverter, load_rules
 from .yamlout import dump_stream
@@ -20,6 +21,12 @@ from .yamlout import dump_stream
 EXIT_OK = 0
 EXIT_ATTENTION = 1
 EXIT_ERROR = 2
+
+#: An integration title becomes the integration's name in the Engine, which
+#: cannot contain spaces or any of \ / : * ? " < > | (Wazuh 5.0 docs). The same
+#: string is repeated in `logsource.product` and in `wazuh.integration.name`, so
+#: a title the API would refuse is refused here instead of at rule creation.
+INTEGRATION_TITLE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,7 +56,15 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TITLE",
         default="custom-migrated",
         help="title of the 5.x integration the rules belong to; written to logsource.product "
-        "and wazuh.integration.name (default: custom-migrated)",
+        "(default: custom-migrated)",
+    )
+    parser.add_argument(
+        "--event-integration",
+        metavar="NAME",
+        default=None,
+        help="name of the integration whose decoders stamp wazuh.integration.name on the events, "
+        "written to the detection. Default: the same as --integration. Set it when the events are "
+        "decoded by another integration, such as a stock one like system-auth",
     )
     parser.add_argument(
         "--field-map",
@@ -99,6 +114,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             sys.stderr.write("error: %s %s is not a directory\n" % (label, directory))
             return EXIT_ERROR
 
+    event_integration = args.event_integration or args.integration
+    for label, title in (("--integration", args.integration), ("--event-integration", event_integration)):
+        if not INTEGRATION_TITLE.match(title):
+            sys.stderr.write(
+                "error: %s %r is not a valid integration title: the title becomes the integration's "
+                "name in the Engine, which cannot contain spaces or any of \\ / : * ? \" < > |\n"
+                % (label, title)
+            )
+            return EXIT_ERROR
+
     field_map = None
     if args.field_map:
         try:
@@ -132,6 +157,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             converter = RuleConverter(
                 rules,
                 integration=args.integration,
+                event_integration=event_integration,
                 field_map=field_map,
                 stable_ids=args.rule_ids == "stable",
             )
@@ -159,9 +185,32 @@ def main(argv: Optional[List[str]] = None) -> int:
                         reasons=["the file could not be read, so none of its decoders are in this report: %s" % message],
                     )
                 )
-            decoder_converter = DecoderConverter(decoders, stable_ids=args.rule_ids == "stable")
+            decoder_converter = DecoderConverter(
+                decoders, stable_ids=args.rule_ids == "stable", field_map=field_map
+            )
             for decoder in decoders:
                 results.append(decoder_converter.convert(decoder))
+
+        # A space is loaded into the Engine through one root decoder, so the run
+        # always writes one and the report says to set it as the space's root.
+        root = root_decoder(args.integration, stable_ids=args.rule_ids == "stable")
+        results.append(
+            Result(
+                kind="decoder",
+                source="root-decoder",
+                line=0,
+                ident=root["name"],
+                title="root decoder for %s" % args.integration,
+                status=CONVERTED,
+                notes=[
+                    "set this as the space's root decoder before promoting: 5.x loads a space "
+                    "through one root decoder, which must be enabled, have no parents and live in "
+                    "the same space. A custom decoder cannot hang off a standard decoder, so a "
+                    "branch that named a stock parent has to be re-rooted here."
+                ],
+                document=root,
+            )
+        )
     except ValueError as error:
         sys.stderr.write("error: %s\n" % error)
         return EXIT_ERROR
@@ -179,6 +228,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         rules_dir=args.rules or "-",
         decoders_dir=args.decoders or "",
         integration=args.integration,
+        event_integration=event_integration,
         version=__version__,
         target=TARGET_RELEASE,
         generated=generated,
@@ -192,6 +242,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         rules_dir=args.rules or "-",
         decoders_dir=args.decoders or "",
         integration=args.integration,
+        event_integration=event_integration,
         version=__version__,
         target=TARGET_RELEASE,
         generated=generated,

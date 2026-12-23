@@ -100,6 +100,119 @@ SIMPLE_FIELD_ELEMENTS = (
 
 _REGEX_META = re.compile(r"[\\^$.\[\]()*+?{}|]")
 
+#: A tag the Content Manager accepts: a dotted ``namespace.name`` pair. A tag
+#: with no dot is not a valid Sigma tag and the rule is refused.
+SIGMA_TAG = re.compile(r"^[a-z0-9_-]+\.[a-z0-9_.-]+$")
+
+#: OS_Regex escapes with an unambiguous PCRE2 equivalent (4.x regex syntax page).
+#: ``\p`` is the punctuation class in OS_Regex and no property in PCRE2, ``\w``
+#: there also covers ``-`` and ``@``, and ``\s`` is only the ASCII space.
+OSREGEX_ESCAPES = {
+    "p": r"[^\w\s]",
+    "w": r"[A-Za-z0-9_@-]",
+    "s": " ",
+    "d": r"\d",
+    "t": r"\t",
+    "W": r"[^A-Za-z0-9_@-]",
+    "D": r"[^0-9]",
+    "S": r"[^ ]",
+}
+
+#: Characters OS_Regex requires escaped. In PCRE2 they are literal, or keep the
+#: escape when the character itself is still special there.
+OSREGEX_LITERAL_ESCAPES = set("$()\\|<")
+
+#: Characters that make an OS_Regex pattern something other than plain text.
+#: A bare dot is not one of them: in OS_Regex ``.`` is a literal dot.
+_OSREGEX_SYNTAX = set("\\^$|()[]*+?{}")
+
+
+def osregex_to_pcre(pattern: str) -> Tuple[Optional[str], List[str]]:
+    """Translate the OS_Regex idioms that map onto PCRE2 without ambiguity.
+
+    OS_Regex and PCRE2 disagree on the meaning of ``.`` and ``\\.`` (the opposite
+    of each other), and on ``\\p``, ``\\w`` and ``\\s``. Anything else is reported
+    instead of guessed at, because a wrong guess changes which events match.
+    """
+
+    out: List[str] = []
+    problems: List[str] = []
+    index = 0
+    while index < len(pattern):
+        char = pattern[index]
+        if char == "\\":
+            if index + 1 >= len(pattern):
+                problems.append("the OS_Regex pattern %r ends in a lone backslash" % pattern)
+                return None, problems
+            nxt = pattern[index + 1]
+            if nxt in OSREGEX_ESCAPES:
+                out.append(OSREGEX_ESCAPES[nxt])
+            elif nxt == ".":
+                # In OS_Regex an escaped dot is the wildcard.
+                out.append(".")
+            elif nxt in OSREGEX_LITERAL_ESCAPES:
+                out.append("\\" + nxt if nxt in "$()\\|" else nxt)
+            else:
+                problems.append(
+                    "the escaped sequence \\%s in the OS_Regex pattern %r has no unambiguous "
+                    "PCRE2 equivalent" % (nxt, pattern)
+                )
+                return None, problems
+            index += 2
+            continue
+        # In OS_Regex a bare dot is a literal dot, which PCRE2 reads as a wildcard.
+        out.append("\\." if char == "." else char)
+        index += 1
+    return "".join(out), problems
+
+
+def strip_empty_alternatives(pattern: str) -> Tuple[str, int]:
+    """Drop empty alternatives from a PCRE2 pattern.
+
+    A trailing or doubled ``|`` leaves an alternative that matches the empty
+    string, so in PCRE2 the whole pattern then matches every value.
+    """
+
+    parts: List[str] = []
+    current: List[str] = []
+    escaped = False
+    in_class = False
+    dropped = 0
+    for char in pattern:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
+        if char == "\\":
+            current.append(char)
+            escaped = True
+            continue
+        if char == "[":
+            in_class = True
+        elif char == "]":
+            in_class = False
+        elif char == "|" and not in_class:
+            if "".join(current):
+                parts.append("".join(current))
+            else:
+                dropped += 1
+            current = []
+            continue
+        current.append(char)
+    if "".join(current):
+        parts.append("".join(current))
+    else:
+        dropped += 1
+    return "|".join(parts), dropped
+
+
+def _literal_text(pattern: str) -> Optional[str]:
+    """The plain text an OS_Regex pattern matches, or None when it has syntax."""
+
+    if any(char in _OSREGEX_SYNTAX for char in pattern):
+        return None
+    return pattern
+
 
 @dataclass
 class Cond:
@@ -253,10 +366,18 @@ class RuleConverter:
         integration: str,
         field_map: Optional[Dict[str, str]] = None,
         stable_ids: bool = True,
+        event_integration: Optional[str] = None,
     ) -> None:
         self.rules = rules
         self.integration = integration
-        self.field_map = field_map or dict(fieldmap.RULE_FIELD_MAP)
+        #: The integration whose decoders stamp `wazuh.integration.name` on the
+        #: event. It is not always the integration the rule is filed under: a
+        #: migrated sshd rule is filed under the user's integration but its
+        #: events are decoded by the stock `system-auth` one.
+        self.event_integration = event_integration or integration
+        self.field_map = dict(fieldmap.RULE_FIELD_MAP)
+        if field_map:
+            self.field_map.update(field_map)
         self.stable_ids = stable_ids
         self.by_sid: Dict[str, Rule4x] = {}
         self.by_group: Dict[str, List[Rule4x]] = {}
@@ -273,32 +394,113 @@ class RuleConverter:
         conditions: List[Cond] = []
         for tag, attrib, text in rule.children:
             if tag in ("match", "regex"):
-                conditions.extend(self._text_condition(tag, attrib, text, notes))
+                conditions.extend(self._text_condition(tag, attrib, text, problems, notes))
             elif tag == "field":
                 condition = self._decoded_field(attrib, text, problems, notes)
                 if condition is not None:
                     conditions.append(condition)
             elif tag in SIMPLE_FIELD_ELEMENTS:
                 conditions.extend(self._named_condition(tag, attrib, text, problems))
+        keys = {condition.key for condition in conditions}
+        if "message|re" in keys and "message|re|i" in keys:
+            problems.append(
+                "this rule mixes a case-insensitive (?i) pattern with a case-sensitive one; in 5.x "
+                "they cannot share one selection, so rewrite the patterns by hand"
+            )
         return conditions
 
+    def _osregex_pattern(
+        self, text: str, problems: List[str], notes: List[str], label: str
+    ) -> Optional[str]:
+        """Translate one OS_Regex pattern to PCRE2, or report why it cannot be."""
+
+        pattern, translation_problems = osregex_to_pcre(text)
+        if pattern is None:
+            problems.extend(translation_problems)
+            return None
+        pattern, dropped = strip_empty_alternatives(pattern)
+        if dropped:
+            notes.append(
+                "an empty alternative (a trailing or doubled '|') was dropped from the %s pattern "
+                "%r: in PCRE2 it matches every value" % (label, text)
+            )
+        if not pattern:
+            problems.append(
+                "the %s pattern %r is only empty alternatives, so it matches everything" % (label, text)
+            )
+            return None
+        try:
+            re.compile(pattern)
+        except re.error as error:
+            problems.append(
+                "the %s pattern %r does not compile as PCRE2 (%s); rewrite it by hand"
+                % (label, text, error)
+            )
+            return None
+        return pattern
+
+    def _inline_group(
+        self, pattern: str, problems: List[str], notes: List[str], label: str
+    ) -> Optional[Tuple[str, str]]:
+        """Return ``(pattern, modifier)`` with a leading ``(?i)`` turned into ``re|i``.
+
+        5.x refuses any inline group that starts with ``(?``, so ``(?i)`` has to
+        become the ``i`` flag and anything else has to be rewritten by hand.
+        """
+
+        if pattern.startswith("(?i)"):
+            notes.append(
+                "the inline (?i) group in the %s pattern was replaced by the re|i flag, which 5.x "
+                "accepts" % label
+            )
+            return pattern[4:], "re|i"
+        if "(?" in pattern:
+            problems.append(
+                "the %s pattern %r contains an inline group, which 5.x refuses when the rule is "
+                "created; use the re|i flag instead of (?i) and a plain group instead of (?:"
+                % (label, pattern)
+            )
+            return None
+        return pattern, "re"
+
     def _text_condition(
-        self, tag: str, attrib: Dict[str, str], text: str, notes: List[str]
+        self, tag: str, attrib: Dict[str, str], text: str, problems: List[str], notes: List[str]
     ) -> List[Cond]:
         negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
-        if tag == "regex":
+        if tag == "match":
             notes.append(
-                "4.x <regex> ran on the raw log with OS_Regex; the rule now uses "
-                "message|re, so check the pattern with logtest"
+                "4.x <match> ignored case and searched the raw log; message|contains is "
+                "case-sensitive and matches the decoded text, so check it with logtest"
             )
-            return [Cond("message|re", text, negate)]
+            alternatives = [part for part in text.split("|") if part.strip()]
+            value: object = alternatives if len(alternatives) > 1 else text
+            return [Cond("message|contains", value, negate)]
+
+        # <regex> was OS_Regex against the raw log, and OS_Regex is not PCRE2.
+        if _literal_text(text) is not None:
+            notes.append(
+                "4.x <regex> %r contained no OS_Regex syntax, so it became message|contains "
+                "instead of a regular expression" % text
+            )
+            return [Cond("message|contains", text, negate)]
+        pattern = self._osregex_pattern(text, problems, notes, "4.x <regex>")
+        if pattern is None:
+            return []
+        flagged = self._inline_group(pattern, problems, notes, "4.x <regex>")
+        if flagged is None:
+            return []
+        pattern, modifier = flagged
+        if _literal_text(pattern) is not None:
+            notes.append(
+                "after translation the OS_Regex pattern %r is plain text, so it became "
+                "message|contains" % text
+            )
+            return [Cond("message|contains", pattern, negate)]
         notes.append(
-            "4.x <match> ignored case and searched the raw log; message|contains is "
-            "case-sensitive and matches the decoded text, so check it with logtest"
+            "4.x <regex> ran on the raw log with OS_Regex; it became message|%s, so check the "
+            "pattern with logtest" % modifier
         )
-        alternatives = [part for part in text.split("|") if part.strip()]
-        value: object = alternatives if len(alternatives) > 1 else text
-        return [Cond("message|contains", value, negate)]
+        return [Cond("message|" + modifier, pattern, negate)]
 
     def _named_condition(
         self, tag: str, attrib: Dict[str, str], text: str, problems: List[str]
@@ -341,17 +543,24 @@ class RuleConverter:
             return None
         kind = (attrib.get("type") or "osregex").strip().lower()
         if name in ("srcip", "dstip") and "/" in text:
-            key = target + "|cidr"
-        elif kind == "pcre2":
-            key = target + "|re"
-        elif kind == "osmatch":
-            key = target + "|contains"
+            return Cond(target + "|cidr", text, negate)
+        if kind == "osmatch":
             notes.append(
                 "field %r used 4.x osmatch, which ignored case; contains does not" % name
             )
-        else:
-            key = target + "|re"
-        return Cond(key, text, negate)
+            return Cond(target + "|contains", text, negate)
+        label = "field %r" % name
+        pattern = text
+        if kind != "pcre2":
+            translated = self._osregex_pattern(text, problems, notes, label)
+            if translated is None:
+                return None
+            pattern = translated
+        flagged = self._inline_group(pattern, problems, notes, label)
+        if flagged is None:
+            return None
+        pattern, modifier = flagged
+        return Cond("%s|%s" % (target, modifier), pattern, negate)
 
     def _node_for(
         self, rule: Rule4x, stack: Tuple[str, ...] = (), depth: int = 0
@@ -513,20 +722,23 @@ class RuleConverter:
             condition = condition[1:-1]
         return selections, condition
 
-    def _bind_integration(self, node: Tuple, selections: Dict[str, dict]) -> Optional[str]:
-        """Add wazuh.integration.name to the first positive selection.
+    def _bind_integration(self, selections: Dict[str, dict], condition: str) -> str:
+        """AND the integration binding into the condition as its own selection.
 
-        Only safe when every branch of the condition must hold; under an
-        ``or`` the binding would narrow the rule to one branch.
+        Mutating an existing selection would lose the binding under an ``or``
+        (only one branch has to hold), so the binding always gets a selection of
+        its own and is ANDed around the whole condition.
         """
 
-        if node[0] == "or":
-            return None
-        for name, selection in selections.items():
-            if name.startswith("selection"):
-                selection["wazuh.integration.name"] = self.integration
-                return name
-        return None
+        name = "selection_integration"
+        while name in selections:
+            name += "_"
+        selections[name] = {"wazuh.integration.name": self.event_integration}
+        if not condition:
+            return name
+        if " " in condition:
+            return "(%s) and %s" % (condition, name)
+        return "%s and %s" % (condition, name)
 
     def _rule_uuid(self, rule: Rule4x) -> str:
         if self.stable_ids:
@@ -680,11 +892,7 @@ class RuleConverter:
                 notes=notes,
             )
 
-        if self._bind_integration(node, selections) is None:
-            notes.append(
-                "wazuh.integration.name was not added because the condition is an or-branch; "
-                "add it to each selection that belongs to this integration"
-            )
+        condition = self._bind_integration(selections, condition)
 
         description = rule.description.strip() or rule.title
         document: Dict[str, object] = {
@@ -714,11 +922,20 @@ class RuleConverter:
         compliance = self._compliance(rule, notes)
         if compliance:
             document["compliance"] = compliance
-        tags = [
+        raw_tags = [
             tag
             for tag in self._group_tags(rule)
             if not any(tag.startswith(prefix) for prefix, _key in fieldmap.COMPLIANCE_PREFIXES)
         ]
+        tags = [tag for tag in raw_tags if SIGMA_TAG.match(tag)]
+        dropped_tags = [tag for tag in raw_tags if tag not in tags]
+        if dropped_tags:
+            notes.append(
+                "4.x group tag(s) %s are not Sigma namespace.name tags, so they were left out of "
+                "`tags`: the Content Manager refuses a tag without a dot. Keep them in "
+                "metadata.description if they matter"
+                % ", ".join(repr(tag) for tag in dropped_tags)
+            )
         if tags:
             document["tags"] = tags
 

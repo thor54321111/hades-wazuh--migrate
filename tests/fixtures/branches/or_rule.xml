@@ -1,0 +1,19 @@
+<!-- Two parents and one child that names both: the child's condition is an
+     or-branch, which the integration binding has to survive. -->
+<group name="branchtest,">
+  <rule id="400101" level="5">
+    <match>alpha</match>
+    <description>Alpha seen.</description>
+  </rule>
+
+  <rule id="400102" level="5">
+    <match>beta</match>
+    <description>Beta seen.</description>
+  </rule>
+
+  <rule id="400103" level="8">
+    <if_sid>400101,400102</if_sid>
+    <match>gamma</match>
+    <description>Gamma after either parent.</description>
+  </rule>
+</group>

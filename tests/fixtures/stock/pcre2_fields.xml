@@ -1,0 +1,25 @@
+<!-- A stock Wazuh 4.14 rule (92004, ruleset/rules/0800-sysmon_id_1.xml) next to
+     two rules written against WCS paths, so the pcre2 conversion is exercised
+     even though the stock rule's decoder field has no WCS path. -->
+<group name="sysmon,windows,">
+  <rule id="92004" level="4">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.commandLine" type="pcre2">\\cmd\.exe</field>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\powershell\.exe</field>
+    <options>no_full_log</options>
+    <description>Powershell process spawned Windows command shell instance</description>
+    <mitre>
+      <id>T1059.003</id>
+    </mitre>
+  </rule>
+
+  <rule id="92010" level="4">
+    <field name="process.command_line" type="pcre2">(?i)\\powershell\.exe</field>
+    <description>PowerShell started from a command line.</description>
+  </rule>
+
+  <rule id="92011" level="4">
+    <field name="process.command_line" type="pcre2">(?:powershell|pwsh)\.exe</field>
+    <description>PowerShell started, non-capturing group in the pattern.</description>
+  </rule>
+</group>

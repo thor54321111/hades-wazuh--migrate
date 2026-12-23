@@ -1,0 +1,28 @@
+<!-- Rules 2503 and 5303 copied verbatim from the stock Wazuh 4.14 ruleset
+     (ruleset/rules/0020-syslog_rules.xml). They pin the OS_Regex conversion:
+     2503 ends two patterns in a bare "|" (an empty alternative in PCRE2, which
+     matches every value) and 5303 uses the OS_Regex punctuation class \p and a
+     quantified anchor "^+", neither of which is valid PCRE2. -->
+<group name="syslog,">
+  <rule id="2503" level="5">
+    <regex>^refused connect from|</regex>
+    <regex>^libwrap refused connection|</regex>
+    <regex>Connection from \S+ denied</regex>
+    <description>syslog: Connection blocked by Tcp Wrappers.</description>
+    <mitre>
+      <id>T1095</id>
+    </mitre>
+    <group>access_denied,pci_dss_10.2.4,gdpr_IV_35.7.d,hipaa_164.312.b,nist_800_53_AU.14,nist_800_53_AC.7,tsc_CC6.1,tsc_CC6.8,tsc_CC7.2,tsc_CC7.3,</group>
+  </rule>
+
+  <rule id="5303" level="3">
+    <if_sid>5300</if_sid>
+    <regex>session opened for user root|^'su root'|</regex>
+    <regex>^+ \S+ \S+\proot$|^\S+ to root on|^SU \S+ \S+ + \S+ \S+-root$</regex>
+    <description>User successfully changed UID to root.</description>
+    <mitre>
+      <id>T1078</id>
+    </mitre>
+    <group>authentication_success,pci_dss_10.2.5,gpg13_7.6,gpg13_7.8,gpg13_7.9,gdpr_IV_35.7.d,gdpr_IV_32.2,hipaa_164.312.b,nist_800_53_AU.14,nist_800_53_AC.7,tsc_CC6.8,tsc_CC7.2,tsc_CC7.3,</group>
+  </rule>
+</group>

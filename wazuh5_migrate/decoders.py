@@ -203,10 +203,20 @@ def _logpar_literal(text: str) -> Optional[str]:
 
 
 class DecoderConverter:
-    def __init__(self, decoders: List[Decoder4x], stable_ids: bool = True) -> None:
+    def __init__(
+        self,
+        decoders: List[Decoder4x],
+        stable_ids: bool = True,
+        field_map: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.decoders = decoders
         self.stable_ids = stable_ids
         self.names = {decoder.name for decoder in decoders}
+        #: `--field-map` applies to decoder `<order>` names as well as to rule
+        #: elements, so the user's entries are merged over the decoder table.
+        self.field_map = dict(fieldmap.DECODER_FIELD_MAP)
+        if field_map:
+            self.field_map.update(field_map)
 
     def _uuid(self, decoder: Decoder4x) -> str:
         if self.stable_ids:
@@ -264,8 +274,10 @@ class DecoderConverter:
             for parent in parents:
                 if parent not in self.names:
                     notes.append(
-                        "parent decoder %r is not in the scanned directories (stock decoder); "
-                        "check that its 5.x name matches decoder/%s/0" % (parent, parent)
+                        "parent decoder %r is not in the scanned directories (stock decoder). A custom "
+                        "decoder cannot hang off a standard decoder in 5.x: a space is loaded through "
+                        "its own root decoder, which must live in the same space. Re-root this branch "
+                        "by hand, or point it at the root decoder this tool wrote" % parent
                     )
 
         program_name = decoder.first("program_name")
@@ -375,7 +387,7 @@ class DecoderConverter:
                 return None
             name = fields[field_index]
             field_index += 1
-            target = fieldmap.DECODER_FIELD_MAP.get(name)
+            target = self.field_map.get(name)
             if target is None:
                 target = "_%s" % name
                 notes.append(
@@ -391,3 +403,35 @@ class DecoderConverter:
         literal <regex> tail is carried over; nothing is invented here."""
 
         return []
+
+
+def root_decoder(integration: str, stable_ids: bool = True) -> Dict[str, object]:
+    """A root decoder for the space, which promotion requires.
+
+    Wazuh 5.0 loads a space into the Engine through exactly one root decoder:
+    it has to be enabled, have no ``parents``, and live in the same space. A 4.x
+    decoder that named a stock parent cannot be promoted on its own, and a
+    custom decoder cannot take a standard decoder as its parent, so every run
+    writes this one and the report says to set it as the space's root decoder.
+    """
+
+    slug = re.sub(r"[^a-z0-9._-]+", "-", integration.lower()).strip("-") or "integration"
+    name = "decoder/%s-root/0" % slug
+    seed = "hades-wazuh-migrate:decoder:root:%s" % integration
+    ident = str(uuid.uuid5(uuid.NAMESPACE_URL, seed)) if stable_ids else str(uuid.uuid4())
+    return {
+        "name": name,
+        "id": ident,
+        "enabled": True,
+        "metadata": {
+            "title": "%s root decoder" % integration,
+            "description": (
+                "Root decoder for the %s integration: the entry point of the decoder tree. "
+                "Set it as the space's root decoder before promoting." % integration
+            ),
+            "author": "migrated by wazuh5-migrate",
+            "compatibility": ["Wazuh 5.0"],
+        },
+        # A root decoder accepts every event; the child decoders narrow it down.
+        "check": [{"event.original": "exists()"}],
+    }

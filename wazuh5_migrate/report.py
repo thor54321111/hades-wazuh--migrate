@@ -23,6 +23,13 @@ BEHAVIOUR_NOTES = [
     "this tool could not map are listed as needing manual work rather than guessed.",
     "5.x rules are self-contained, so one event can now produce findings from several rules. 4.x "
     "stopped at the deepest matching rule.",
+    "4.x `<regex>` ran on the raw log with OS_Regex, which is not PCRE2: `.` and `\\.` mean the "
+    "opposite of each other, and `\\p`, `\\w` and `\\s` cover different characters. Patterns were "
+    "translated where the mapping is exact, and listed as needing manual work where it is not.",
+    "4.x group names are not Sigma tags. Only groups already shaped as `namespace.name` are kept in "
+    "`tags`; the rest are named in this report, because the Content Manager refuses a tag with no dot.",
+    "A space is loaded into the Engine through one root decoder (enabled, no parents, same space). "
+    "This run writes one for the integration; set it as the space's root decoder before promoting.",
 ]
 
 
@@ -93,6 +100,7 @@ def build_markdown(
     generated: str,
     rule_files: int,
     decoder_files: int,
+    event_integration: str = "",
 ) -> str:
     rules = [result for result in results if result.kind == "rule"]
     decoders = [result for result in results if result.kind == "decoder"]
@@ -115,6 +123,13 @@ def build_markdown(
         lines.append("| Decoders | `%s` | %d | %d |" % (decoders_dir, decoder_files, len(decoders)))
     lines.append("")
     lines.append("Target integration: `%s` (written to `logsource.product`)." % integration)
+    lines.append("")
+    lines.append(
+        "`wazuh.integration.name` is written as `%s`: the integration whose decoders stamp the "
+        "events. It is the same as the target integration unless `--event-integration` says "
+        "otherwise. A rule whose name does not match the integration that decoded the event never "
+        "matches." % (event_integration or integration)
+    )
     lines.append("")
     lines.append("## Summary")
     lines.append("")
@@ -174,13 +189,18 @@ def build_markdown(
         "because `logsource.product` must match it." % integration
     )
     lines.append(
-        "2. Create each rule with `POST /_plugins/_content_manager/rules` and "
+        "2. Set the root decoder: promote needs one per space, enabled, with no parents and in the "
+        "same space. Use the root decoder this run wrote (`decoders/root-decoder.yaml`) unless the "
+        "space already has one."
+    )
+    lines.append(
+        "3. Create each rule with `POST /_plugins/_content_manager/rules` and "
         "`{\"integration\": \"<integration-uuid>\", \"resource\": <one YAML document>}`. Wazuh assigns "
         "its own rule UUID and replaces the `id` this tool wrote."
     )
-    lines.append("3. Promote to the Test space, then check each rule with `logtest` (`message.detection.matches`).")
-    lines.append("4. Promote to Custom and add the integration to a detector. A detector holds at most 50 rules.")
-    lines.append("5. Fix everything listed as needing manual work, then set `enabled: true` on it.")
+    lines.append("4. Promote to the Test space, then check each rule with `logtest` (`message.detection.matches`).")
+    lines.append("5. Promote to Custom and add the integration to a detector. A detector holds at most 50 rules.")
+    lines.append("6. Fix everything listed as needing manual work, then set `enabled: true` on it.")
     lines.append("")
     return "\n".join(lines)
 
@@ -193,6 +213,7 @@ def build_json(
     version: str,
     target: str,
     generated: str,
+    event_integration: str = "",
 ) -> dict:
     summary = _counts(results)
     return {
@@ -201,6 +222,7 @@ def build_json(
         "target": target,
         "generated": generated,
         "integration": integration,
+        "event_integration": event_integration or integration,
         "inputs": {"rules": rules_dir, "decoders": decoders_dir or None},
         "summary": summary,
         "attention_required": any(result.needs_attention for result in results),

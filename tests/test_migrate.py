@@ -7,6 +7,7 @@ Run from the repository root:
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -71,7 +72,7 @@ class FullRunTest(unittest.TestCase):
         )
         self.assertEqual(
             self.data["summary"]["decoders"],
-            {"converted": 1, "needs_manual_work": 1, "unsupported": 1, "dropped": 0},
+            {"converted": 2, "needs_manual_work": 1, "unsupported": 1, "dropped": 0},
         )
         self.assertTrue(self.data["attention_required"])
 
@@ -98,7 +99,11 @@ class FullRunTest(unittest.TestCase):
             "myapp-child": "needs_manual_work",
             "json-alerts": "unsupported",
         }
-        actual = {key[1]: value for key, value in self.status.items() if key[0] == "decoder"}
+        actual = {
+            key[1]: value
+            for key, value in self.status.items()
+            if key[0] == "decoder" and not key[1].endswith("-root/0")
+        }
         self.assertEqual(actual, expected)
 
     def test_report_lists_every_rule_and_decoder(self):
@@ -106,7 +111,7 @@ class FullRunTest(unittest.TestCase):
             self.assertIn("| %s |" % ident, self.report)
         for name in ("myapp", "myapp-child", "json-alerts"):
             self.assertIn("| %s |" % name, self.report)
-        self.assertIn("| Converted | 4 | 1 |", self.report)
+        self.assertIn("| Converted | 4 | 2 |", self.report)
         self.assertIn("| Needs manual work | 5 | 1 |", self.report)
 
     def test_report_explains_the_reason_for_each_problem(self):
@@ -125,13 +130,26 @@ class FullRunTest(unittest.TestCase):
 
     def test_if_sid_parent_conditions_are_flattened(self):
         # 100106 inherits 100101's <match> and keeps its own <srcip>.
-        self.assertIn("condition: selection and selection_2", self.rules_yaml)
+        self.assertIn(
+            "condition: '(selection and selection_2) and selection_integration'", self.rules_yaml
+        )
         self.assertIn("source.ip: '203.0.113.5'", self.rules_yaml)
         self.assertIn("message|contains: invalid user", self.rules_yaml)
 
     def test_negated_field_becomes_a_filter(self):
-        self.assertIn("condition: selection and not filter", self.rules_yaml)
+        self.assertIn(
+            "condition: '(selection and not filter) and selection_integration'", self.rules_yaml
+        )
         self.assertIn("source.ip|cidr: 10.0.0.0/8", self.rules_yaml)
+
+    def test_root_decoder_is_written(self):
+        path = os.path.join(self.out, "decoders", "root-decoder.yaml")
+        self.assertTrue(os.path.exists(path))
+        with open(path, encoding="utf-8") as handle:
+            root = handle.read()
+        self.assertIn("name: decoder/custom-integration-root/0", root)
+        self.assertNotIn("parents:", root)
+        self.assertIn("root decoder", self.report)
 
     def test_rules_that_need_work_are_written_disabled(self):
         documents = [block for block in self.rules_yaml.split("---") if block.strip()]
@@ -242,6 +260,180 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(
             _tokenize_regex(r"(a|b) from (\S+)"), [("group", "a|b"), ("literal", " from "), ("group", "\\S+")]
         )
+
+
+class ReviewFixTest(unittest.TestCase):
+    """Regression tests for the five findings from the Wazuh community review.
+
+    The stock rule files are fixtures: 2503 (two patterns ending in a bare "|")
+    and 5303 ("\\p" and a quantified anchor "^+") come from the shipped 4.14
+    ruleset, so the tests pin what those two really convert to.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.stock = tempfile.mkdtemp(prefix="wazuh5-migrate-stock-")
+        cls.stock_proc = run(
+            "--rules",
+            os.path.join(FIXTURES, "stock"),
+            "--out",
+            cls.stock,
+            "--integration",
+            "sshd",
+            "--event-integration",
+            "system-auth",
+        )
+        with open(os.path.join(cls.stock, "MIGRATION-REPORT.md"), encoding="utf-8") as handle:
+            cls.stock_report = handle.read()
+        with open(os.path.join(cls.stock, "migration-report.json"), encoding="utf-8") as handle:
+            cls.stock_data = json.load(handle)
+        cls.stock_yaml = ""
+        for name in sorted(os.listdir(os.path.join(cls.stock, "rules"))):
+            with open(os.path.join(cls.stock, "rules", name), encoding="utf-8") as handle:
+                cls.stock_yaml += handle.read()
+
+        cls.branches = tempfile.mkdtemp(prefix="wazuh5-migrate-branches-")
+        cls.branches_proc = run(
+            "--rules",
+            os.path.join(FIXTURES, "branches"),
+            "--out",
+            cls.branches,
+            "--integration",
+            "branchtest",
+            "--event-integration",
+            "system-auth",
+        )
+        with open(os.path.join(cls.branches, "rules", "or_rule.yaml"), encoding="utf-8") as handle:
+            cls.branches_yaml = handle.read()
+
+        cls.tags = tempfile.mkdtemp(prefix="wazuh5-migrate-tags-")
+        cls.tags_proc = run("--rules", os.path.join(FIXTURES, "rules"), "--out", cls.tags)
+        with open(os.path.join(cls.tags, "MIGRATION-REPORT.md"), encoding="utf-8") as handle:
+            cls.tags_report = handle.read()
+        with open(os.path.join(cls.tags, "rules", "local_rules.yaml"), encoding="utf-8") as handle:
+            cls.tags_yaml = handle.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        for path in (cls.stock, cls.branches, cls.tags):
+            shutil.rmtree(path, ignore_errors=True)
+
+    @staticmethod
+    def _result(data, ident):
+        for item in data["results"]:
+            if item["id"] == ident:
+                return item
+        raise AssertionError("%s is not in the report" % ident)
+
+    @staticmethod
+    def _tag_values(text):
+        values = []
+        inside = False
+        for line in text.splitlines():
+            if line.strip() == "tags:":
+                inside = True
+                continue
+            if inside and line.startswith("  - "):
+                values.append(line[4:].strip().strip("'"))
+            elif inside and line.strip():
+                inside = False
+        return values
+
+    # 1. Tags
+    def test_no_generated_tag_lacks_a_dot(self):
+        tags = self._tag_values(self.tags_yaml)
+        self.assertEqual(tags, [], "every 4.x group in this fixture is undotted")
+        for tag in tags:
+            self.assertRegex(tag, r"^[a-z0-9_-]+\.[a-z0-9_.-]+$")
+
+    def test_dropped_group_tags_are_listed_in_the_report(self):
+        self.assertIn("authentication_failed", self.tags_report)
+        self.assertIn("not Sigma namespace.name tags", self.tags_report)
+
+    # 2. wazuh.integration.name
+    def test_event_integration_is_written_to_every_rule(self):
+        self.assertIn("wazuh.integration.name: system-auth", self.stock_yaml)
+        self.assertIn("product: sshd", self.stock_yaml)
+        self.assertEqual(
+            self.stock_yaml.count("wazuh.integration.name: system-auth"),
+            self.stock_yaml.count("enabled:"),
+        )
+
+    def test_integration_binding_survives_an_or_branch(self):
+        self.assertIn(" or selection_", self.branches_yaml)
+        self.assertIn("and selection_integration", self.branches_yaml)
+        self.assertEqual(
+            self.branches_yaml.count("wazuh.integration.name: system-auth"),
+            self.branches_yaml.count("enabled:"),
+        )
+
+    def test_an_invalid_integration_title_is_refused(self):
+        proc = run("--rules", os.path.join(FIXTURES, "clean"), "--integration", "My Rules")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not a valid integration title", proc.stderr)
+        proc = run("--rules", os.path.join(FIXTURES, "clean"), "--event-integration", "has space")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--event-integration", proc.stderr)
+
+    # 3. --field-map
+    def test_field_map_reaches_decoder_order_fields(self):
+        out = tempfile.mkdtemp(prefix="wazuh5-migrate-fieldmap-")
+        try:
+            proc = run(
+                "--decoders",
+                os.path.join(FIXTURES, "fieldmap", "decoders"),
+                "--field-map",
+                os.path.join(FIXTURES, "fieldmap", "map.json"),
+                "--out",
+                out,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(os.path.join(out, "decoders", "kv.yaml"), encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("<user.name> <source.ip> <event.action>", text)
+            self.assertNotIn("_myfield", text)
+        finally:
+            shutil.rmtree(out, ignore_errors=True)
+
+    # 4. OS_Regex
+    def test_a_trailing_pipe_is_not_emitted(self):
+        self.assertIn("'^refused connect from'", self.stock_yaml)
+        self.assertNotIn("^refused connect from|", self.stock_yaml)
+        self.assertNotIn("|'", self.stock_yaml)
+        self.assertIsNone(re.search(r"\|re(?:\|i)?: .*\|$", self.stock_yaml, re.MULTILINE))
+        self.assertIn("empty alternative", self.stock_report)
+
+    def test_an_osregex_pattern_that_is_not_pcre2_needs_work(self):
+        rule = self._result(self.stock_data, "5303")
+        self.assertEqual(rule["status"], "needs_manual_work")
+        self.assertTrue(any("does not compile as PCRE2" in reason for reason in rule["reasons"]))
+        self.assertNotIn("\\proot", self.stock_yaml)
+        # The part of the same rule that does translate is kept.
+        self.assertIn("session opened for user root", self.stock_yaml)
+
+    def test_an_osregex_literal_becomes_contains(self):
+        # The third <regex> of 2503 has no OS_Regex syntax at all.
+        self.assertIn("'Connection from [^ ]+ denied'", self.stock_yaml)
+
+    def test_pcre2_inline_flag_becomes_the_re_i_modifier(self):
+        self.assertIn("process.command_line|re|i:", self.stock_yaml)
+        self.assertNotIn("(?i)", self.stock_yaml)
+        rule = self._result(self.stock_data, "92011")
+        self.assertEqual(rule["status"], "needs_manual_work")
+        self.assertTrue(any("inline group" in reason for reason in rule["reasons"]))
+
+    # 5. Root decoder
+    def test_a_rules_only_run_still_writes_the_root_decoder(self):
+        path = os.path.join(self.stock, "decoders", "root-decoder.yaml")
+        self.assertTrue(os.path.exists(path))
+        with open(path, encoding="utf-8") as handle:
+            root = handle.read()
+        self.assertIn("name: decoder/sshd-root/0", root)
+        self.assertNotIn("parents:", root)
+        self.assertIn("Set the root decoder", self.stock_report)
+
+    def test_a_stock_parent_is_explained(self):
+        self.assertIn("cannot hang off a standard decoder", self.stock_report)
 
 
 if __name__ == "__main__":

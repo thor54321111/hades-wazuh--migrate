@@ -28,11 +28,20 @@ For rules (`--rules`):
 - maps 4.x field names to Wazuh Common Schema paths (`srcip` to `source.ip`,
   `program_name` to `process.name`, and so on) and turns `negate="yes"` into the
   Sigma `selection and not filter` idiom;
-- converts `match` to `message|contains`, `regex` to `message|re`, and IP
-  conditions to `|cidr`;
+- converts `match` to `message|contains` and IP conditions to `|cidr`;
+- translates `<regex>` from OS_Regex to PCRE2 where the mapping is exact: `.` and
+  `\.` mean the opposite of each other, `\p` is the punctuation class, `\w` also
+  covers `-` and `@`, and `\s` is only the space. It drops empty alternatives (a
+  trailing `|` matches every value in PCRE2), turns a pattern with no syntax left
+  into `message|contains`, turns a leading `(?i)` into the `re|i` flag, and
+  reports the patterns it cannot translate instead of emitting something the
+  Indexer refuses or silently widens;
 - carries `description` into `metadata.title` and `metadata.description`,
-  `<group>` into `tags` and the `compliance` object, `<mitre>` into
-  `mitre.technique`, and `<category>` / `<program_name>` into `logsource`;
+  `<mitre>` into `mitre.technique`, `<category>` / `<program_name>` into
+  `logsource`, and the 4.x `<group>` names into `tags` only when they are already
+  dotted `namespace.name` tags. A tag with no dot is not a valid Sigma tag and
+  the Content Manager refuses the rule, so the other group names are listed in
+  the report instead of being written;
 - drops 4.x grouping rules (level 0 or `noalert`), because 5.x rules cannot
   chain and the integration replaces what those rules existed for;
 - reports `frequency`, `timeframe`, `same_*`, `different_*`, `if_matched_*`,
@@ -47,9 +56,15 @@ For decoders (`--decoders`):
 - turns `<regex>` plus `<order>` into a `parse|message` logpar expression, but
   only when the pattern is made of plain capture groups and literal text;
 - maps 4.x decoder field names to WCS paths, and uses `_`-prefixed temporary
-  fields for names it cannot map;
+  fields for names it cannot map. The same `--field-map` file extends this table
+  as well as the rule one, so a name in `<order>` can be mapped from the command
+  line;
 - reports plugin decoders, first-time-seen, and anything with no 5.x
-  equivalent.
+  equivalent;
+- writes a root decoder for the integration (`decoders/root-decoder.yaml`). A
+  space is loaded into the Engine through exactly one root decoder, and a custom
+  decoder cannot take a standard decoder as its parent, so set it as the space's
+  root decoder before promoting.
 
 Output, per input file:
 
@@ -97,13 +112,30 @@ checkout. It only reads them.
 | `--rules DIR` | directory of 4.x rules (`*.xml`, scanned recursively) |
 | `--decoders DIR` | directory of 4.x decoders (`*.xml`, scanned recursively) |
 | `-o, --out DIR` | output directory (default `./migrated`) |
-| `--integration TITLE` | title of the 5.x integration the rules belong to. It is written to `logsource.product`, which the Indexer requires to match the integration's `metadata.title`, and to `wazuh.integration.name` in the detection. Default `custom-migrated` |
-| `--field-map FILE` | JSON object of extra `{"4x.field": "wcs.path"}` mappings, for decoder fields this tool does not know |
+| `--integration TITLE` | title of the 5.x integration the rules are filed under. It is written to `logsource.product`, which the Indexer requires to match the integration's `metadata.title`. Default `custom-migrated` |
+| `--event-integration NAME` | name of the integration whose decoders stamp `wazuh.integration.name` on the event, written to the detection. Default: the same as `--integration`. Set it when the events are decoded by another integration, such as a stock one like `system-auth` |
+| `--field-map FILE` | JSON object of extra `{"4x.field": "wcs.path"}` mappings, for rule elements and decoder `<order>` fields this tool does not know |
 | `--rule-ids stable\|random` | `stable` (default) writes a UUIDv5 derived from the source file and rule id, so two runs produce identical output. `random` writes a fresh UUIDv4 |
 | `--json-report FILE` | where to write the JSON report (default `<out>/migration-report.json`) |
 
 Exit codes: `0` everything converted, `1` something needs manual work or is
 unsupported, `2` bad usage or an unreadable input.
+
+The two integration options answer different questions. `--integration` is the
+integration you file the rules under: `logsource.product` has to equal its
+title or the API refuses the rule. `--event-integration` is the integration
+whose decoders stamp `wazuh.integration.name` on the event, and the detection
+only matches events that carry that name. They are the same unless the logs are
+still decoded by a stock integration: a migrated sshd rule is filed under your
+title, but its events carry `system-auth`, so `--event-integration system-auth`
+is what keeps it matching. Both values have to be usable as an integration name
+in the Engine, which cannot contain spaces or any of `\ / : * ? " < > |`.
+
+A space is loaded into the Engine through exactly one root decoder: enabled, no
+parents, in the same space. Every run writes one (`decoders/root-decoder.yaml`),
+because a 4.x decoder that named a stock parent cannot be promoted on its own
+and a custom decoder cannot hang off a standard one. Set it as the space's root
+decoder before promoting, unless the space already has one.
 
 ```bash
 # in CI: fail the build when a new rule needs a human
@@ -117,9 +149,9 @@ that contains one of each case. The integration is named `sshd` here.
 
 ```text
 $ wazuh5-migrate --rules tests/fixtures/rules --decoders tests/fixtures/decoders --out /tmp/final --integration sshd
-wazuh5-migrate 0.1.0 -> Wazuh 5.0
+wazuh5-migrate 0.1.1 -> Wazuh 5.0
   rules    converted 4, needs manual work 5, unsupported 1, dropped 1
-  decoders converted 1, needs manual work 1, unsupported 1, dropped 0
+  decoders converted 2, needs manual work 1, unsupported 1, dropped 0
   report   /tmp/final/MIGRATION-REPORT.md
   rules    /tmp/final/rules
   decoders /tmp/final/decoders
@@ -133,7 +165,7 @@ wazuh5-migrate 0.1.0 -> Wazuh 5.0
 
 | Status | Rules | Decoders |
 |---|---|---|
-| Converted | 4 | 1 |
+| Converted | 4 | 2 |
 | Needs manual work | 5 | 1 |
 | Unsupported | 1 | 1 |
 | Dropped (grouping rule) | 1 | 0 |
@@ -175,28 +207,31 @@ metadata:
 logsource:
   product: sshd
 detection:
-  condition: selection and selection_2
+  condition: '(selection and selection_2) and selection_integration'
   selection:
     source.ip: '203.0.113.5'
-    wazuh.integration.name: sshd
   selection_2:
     message|contains: invalid user
-tags:
-  - sshd
-  - authentication
+  selection_integration:
+    wazuh.integration.name: sshd
 ```
 
 A rule with `negate="yes"` becomes a filter, and a CIDR becomes `|cidr`:
 
 ```yaml
 detection:
-  condition: selection and not filter
+  condition: '(selection and not filter) and selection_integration'
   selection:
-    message|re: Failed password
-    wazuh.integration.name: sshd
+    message|contains: Failed password
   filter:
     source.ip|cidr: 10.0.0.0/8
+  selection_integration:
+    wazuh.integration.name: sshd
 ```
+
+The binding is a selection of its own rather than a field added to an existing
+one, so it survives a condition with an `or` in it: a rule that inherits two
+parents keeps matching only its own integration, instead of matching nothing.
 
 A decoder becomes a logpar expression:
 

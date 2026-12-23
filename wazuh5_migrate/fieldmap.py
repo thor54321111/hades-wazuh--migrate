@@ -132,7 +132,12 @@ COMPLIANCE_PREFIXES = (
 
 
 def load_field_map(path: str) -> Dict[str, str]:
-    """Read a user field map, merged over the built-in table."""
+    """Read a user field map.
+
+    The entries are returned as written, not merged: the same file is applied to
+    both tables, ``RULE_FIELD_MAP`` for rule elements and ``DECODER_FIELD_MAP``
+    for the names in a decoder's ``<order>``.
+    """
 
     import json
 
@@ -140,7 +145,7 @@ def load_field_map(path: str) -> Dict[str, str]:
         data = json.load(handle)
     if not isinstance(data, dict):
         raise ValueError("field map must be a JSON object of {\"4x.name\": \"wcs.path\"}")
-    merged = dict(RULE_FIELD_MAP)
+    merged: Dict[str, str] = {}
     for key, value in data.items():
         if not isinstance(value, str) or not value:
             raise ValueError("field map value for %r must be a non-empty string" % key)
