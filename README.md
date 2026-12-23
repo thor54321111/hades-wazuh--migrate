@@ -76,8 +76,8 @@ rule cannot start producing findings by accident.
 Python 3.9 or newer. No dependencies.
 
 ```bash
-git clone https://github.com/thor54321111/hades-wazuh-migrate.git
-cd hades-wazuh-migrate
+git clone https://github.com/thor54321111/hades-wazuh--migrate.git
+cd hades-wazuh--migrate
 pip install .
 ```
 
@@ -227,7 +227,7 @@ parse|message:
 
 4.x rules chain: rule 100106 fires only if rule 100101 matched first. 5.x rules
 are self-contained, so the chain has to become one condition. This tool walks
-`if_sid` and `if_group` upwards, merges the conditions it finds, and and-combines
+`if_sid` and `if_group` upwards, merges the conditions it finds, and combines
 them with the rule's own. Where a parent cannot be merged, the rule is reported
 instead of being silently widened:
 
