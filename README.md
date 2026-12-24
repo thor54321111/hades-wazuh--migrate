@@ -84,7 +84,7 @@ Python 3.9 or newer. No dependencies.
 
 ```bash
 git clone https://github.com/thor54321111/hades-wazuh-migrate.git
-cd hades-wazuh--migrate
+cd hades-wazuh-migrate
 pip install .
 ```
 
