@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from . import fieldmap, xmlread
+from . import fieldmap, regexcheck, xmlread
 from .model import CONVERTED, DROPPED, NEEDS_WORK, UNSUPPORTED, Result
 
 #: 4.x numeric level -> 5.x keyword (migration guide, "Map severity levels").
@@ -160,6 +160,14 @@ def osregex_to_pcre(pattern: str) -> Tuple[Optional[str], List[str]]:
                 return None, problems
             index += 2
             continue
+        if char == "{" or char == "}":
+            # OS_Regex has no repetition braces (the syntax table lists only
+            # ``+`` and ``*``), so a brace is a literal there. PCRE2 reads it as
+            # a quantifier and the Indexer's Java engine refuses the pattern
+            # outright, so the literal brace is escaped.
+            out.append("\\" + char)
+            index += 1
+            continue
         # In OS_Regex a bare dot is a literal dot, which PCRE2 reads as a wildcard.
         out.append("\\." if char == "." else char)
         index += 1
@@ -216,11 +224,54 @@ def _literal_text(pattern: str) -> Optional[str]:
 
 @dataclass
 class Cond:
-    """One field condition inside a Sigma selection."""
+    """One field condition inside a Sigma detection.
+
+    ``pool`` says how 4.x combined this condition with the rule's others. Every
+    ``<match>`` and ``<regex>`` in a rule shared one alternative pool (any one of
+    them fires the rule), and the alternatives inside a single named element such
+    as ``<id>^632$|^4728$</id>`` are alternatives of each other as well. Two
+    different named elements, and a ``<field>``, had to hold together with them.
+    A condition with no pool is one of those ANDed conditions.
+    """
 
     key: str
     value: object
     negate: bool = False
+    pool: Optional[str] = None
+
+
+def match_anchor(value: str) -> Tuple[str, str]:
+    """Split an OS_Match value into its anchor kind and the bare text.
+
+    ``<match>`` is OS_Match, where only ``^``, ``$``, ``|`` and ``!`` are special.
+    A value of ``^sshd`` is therefore an anchored prefix, not the literal string
+    ``^sshd``: emitting it as an equality or a ``contains`` value produces a rule
+    that can never match.
+    """
+
+    starts = value.startswith("^")
+    ends = value.endswith("$") and not value.endswith("\\$")
+    body = value[1:] if starts else value
+    if ends:
+        body = body[:-1]
+    if not body:
+        return "contains", value
+    if starts and ends:
+        return "exact", body
+    if starts:
+        return "startswith", body
+    if ends:
+        return "endswith", body
+    return "contains", value
+
+
+#: OS_Match anchor kind -> the Sigma detection key that expresses it.
+MATCH_KEYS = {
+    "exact": "message",
+    "startswith": "message|startswith",
+    "endswith": "message|endswith",
+    "contains": "message|contains",
+}
 
 
 @dataclass
@@ -367,6 +418,7 @@ class RuleConverter:
         field_map: Optional[Dict[str, str]] = None,
         stable_ids: bool = True,
         event_integration: Optional[str] = None,
+        checker: Optional[regexcheck.RegexChecker] = None,
     ) -> None:
         self.rules = rules
         self.integration = integration
@@ -379,6 +431,7 @@ class RuleConverter:
         if field_map:
             self.field_map.update(field_map)
         self.stable_ids = stable_ids
+        self.checker = checker or regexcheck.RegexChecker()
         self.by_sid: Dict[str, Rule4x] = {}
         self.by_group: Dict[str, List[Rule4x]] = {}
         for rule in rules:
@@ -392,6 +445,7 @@ class RuleConverter:
         self, rule: Rule4x, problems: List[str], notes: List[str]
     ) -> List[Cond]:
         conditions: List[Cond] = []
+        named_index = 0
         for tag, attrib, text in rule.children:
             if tag in ("match", "regex"):
                 conditions.extend(self._text_condition(tag, attrib, text, problems, notes))
@@ -400,12 +454,19 @@ class RuleConverter:
                 if condition is not None:
                     conditions.append(condition)
             elif tag in SIMPLE_FIELD_ELEMENTS:
-                conditions.extend(self._named_condition(tag, attrib, text, problems))
+                conditions.extend(
+                    self._named_condition(
+                        tag, attrib, text, problems, notes, pool="named:%d" % named_index
+                    )
+                )
+                named_index += 1
         keys = {condition.key for condition in conditions}
         if "message|re" in keys and "message|re|i" in keys:
-            problems.append(
-                "this rule mixes a case-insensitive (?i) pattern with a case-sensitive one; in 5.x "
-                "they cannot share one selection, so rewrite the patterns by hand"
+            # The two modifiers now live in separate selections that are ORed, so
+            # nothing has to be rewritten here; the note says why they split.
+            notes.append(
+                "this rule mixes a case-insensitive (?i) pattern with a case-sensitive one; each "
+                "became its own selection and the selections are ORed"
             )
         return conditions
 
@@ -418,6 +479,11 @@ class RuleConverter:
         if pattern is None:
             problems.extend(translation_problems)
             return None
+        if "{" in text or "}" in text:
+            notes.append(
+                "the %s pattern %r used braces, which OS_Regex reads as literal text; they were "
+                "escaped for PCRE2, where a bare brace is a repetition" % (label, text)
+            )
         pattern, dropped = strip_empty_alternatives(pattern)
         if dropped:
             notes.append(
@@ -437,7 +503,29 @@ class RuleConverter:
                 % (label, text, error)
             )
             return None
+        if not self._java_compatible(pattern, label, problems):
+            return None
         return pattern
+
+    def _java_compatible(self, pattern: str, label: str, problems: List[str]) -> bool:
+        """Check one emitted pattern against the Indexer's Java regex engine."""
+
+        verdict = self.checker.check(pattern)
+        if verdict.ok:
+            return True
+        if verdict.status == regexcheck.JAVA_FAIL:
+            problems.append(
+                "the %s pattern %r is refused by the Indexer's Java regex engine (%s); the rule "
+                "would be rejected when it is created, so rewrite the pattern by hand"
+                % (label, pattern, verdict.reason)
+            )
+        else:
+            problems.append(
+                "the %s pattern %r is outside the conservative Java-compatibility subset this tool "
+                "checks when no Java runtime is available (%s); check it with Java installed, or "
+                "rewrite it by hand" % (label, pattern, verdict.reason)
+            )
+        return False
 
     def _inline_group(
         self, pattern: str, problems: List[str], label: str
@@ -467,13 +555,7 @@ class RuleConverter:
     ) -> List[Cond]:
         negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
         if tag == "match":
-            notes.append(
-                "4.x <match> ignored case and searched the raw log; message|contains is "
-                "case-sensitive and matches the decoded text, so check it with logtest"
-            )
-            alternatives = [part for part in text.split("|") if part.strip()]
-            value: object = alternatives if len(alternatives) > 1 else text
-            return [Cond("message|contains", value, negate)]
+            return self._match_conditions(text, negate, notes)
 
         # <regex> was OS_Regex against the raw log, and OS_Regex is not PCRE2.
         if _literal_text(text) is not None:
@@ -481,7 +563,7 @@ class RuleConverter:
                 "4.x <regex> %r contained no OS_Regex syntax, so it became message|contains "
                 "instead of a regular expression" % text
             )
-            return [Cond("message|contains", text, negate)]
+            return [Cond("message|contains", text, negate, "text")]
         pattern = self._osregex_pattern(text, problems, notes, "4.x <regex>")
         if pattern is None:
             return []
@@ -494,7 +576,7 @@ class RuleConverter:
                 "after translation the OS_Regex pattern %r is plain text, so it became "
                 "message|contains" % text
             )
-            return [Cond("message|contains", pattern, negate)]
+            return [Cond("message|contains", pattern, negate, "text")]
         if modifier != "re":
             notes.append(
                 "the inline (?i) group in the 4.x <regex> pattern was replaced by the re|i flag, "
@@ -504,24 +586,110 @@ class RuleConverter:
             "4.x <regex> ran on the raw log with OS_Regex; it became message|%s, so check the "
             "pattern with logtest" % modifier
         )
-        return [Cond("message|" + modifier, pattern, negate)]
+        return [Cond("message|" + modifier, pattern, negate, "text")]
+
+    def _match_conditions(self, text: str, negate: bool, notes: List[str]) -> List[Cond]:
+        """Turn one 4.x <match> into Sigma conditions that keep its anchors.
+
+        OS_Match treats ``^``, ``$`` and ``|`` as syntax, so ``^sshd`` is a prefix
+        and ``^a$`` is an exact value. Emitting the raw text as ``contains`` (or as
+        an equality value) produces a rule that never matches anything, which is
+        what a reviewer saw on a stock 4.x ruleset.
+        """
+
+        alternatives = [part.strip() for part in text.split("|") if part.strip()] or [text]
+        grouped: Dict[str, List[str]] = {}
+        kinds: Dict[str, str] = {}
+        for value in alternatives:
+            kind, body = match_anchor(value)
+            key = MATCH_KEYS[kind]
+            kinds[key] = kind
+            grouped.setdefault(key, []).append(body)
+        if len(kinds) > 1:
+            notes.append(
+                "4.x <match> %r mixes anchored and plain alternatives; each group became its own "
+                "selection and the selections are ORed, so the alternatives still behave as "
+                "alternatives" % text
+            )
+        if any(kind != "contains" for kind in kinds.values()):
+            notes.append(
+                "4.x <match> anchors are kept: %s. 4.x <match> ignored case and these modifiers do "
+                "not, so check the spelling against your logs with logtest"
+                % ", ".join(sorted("%s -> %s" % (kind, key) for key, kind in kinds.items()))
+            )
+        else:
+            notes.append(
+                "4.x <match> ignored case and searched the raw log; message|contains is "
+                "case-sensitive and matches the decoded text, so check it with logtest"
+            )
+        conditions: List[Cond] = []
+        for key, values in grouped.items():
+            conditions.append(Cond(key, values if len(values) > 1 else values[0], negate, "text"))
+        return conditions
 
     def _named_condition(
-        self, tag: str, attrib: Dict[str, str], text: str, problems: List[str]
+        self,
+        tag: str,
+        attrib: Dict[str, str],
+        text: str,
+        problems: List[str],
+        notes: List[str],
+        pool: Optional[str] = None,
     ) -> List[Cond]:
+        """One 4.x element such as ``<id>``, ``<srcip>`` or ``<extra_data>``.
+
+        A named element is compared with OS_Match, so ``|`` separates
+        alternatives and ``^``/``$`` anchor them: ``<id>^632$|^4728$</id>`` means
+        the event code is one of those two, and ``<extra_data>^Microsoft
+        Antimalware</extra_data>`` is a prefix. Emitting the raw text as an
+        equality value produced a rule that never matched anything.
+        """
+
         target = self.field_map.get(tag)
         if not target:
             problems.append("4.x element <%s> has no WCS mapping in this tool" % tag)
             return []
+        if not text.strip():
+            problems.append(
+                "4.x element <%s /> is empty, which meant that the field is present; 5.x has no "
+                "documented presence condition at rule level, so write this one by hand" % tag
+            )
+            return []
         negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
-        values = [part for part in text.split(",") if part.strip()] or [text]
-        if tag in ("srcip", "dstip"):
-            if any("/" in value for value in values):
-                return [Cond(target + "|cidr", values if len(values) > 1 else values[0], negate)]
-            return [Cond(target, values if len(values) > 1 else values[0], negate)]
-        if len(values) > 1:
-            return [Cond(target, values, negate)]
-        return [Cond(target, text, negate)]
+        alternatives: List[str] = []
+        for part in text.split("|"):
+            alternatives.extend([item for item in part.split(",") if item.strip()])
+        alternatives = alternatives or [text]
+        if tag in ("srcip", "dstip") and any("/" in value for value in alternatives):
+            values = alternatives
+            return [
+                Cond(
+                    target + "|cidr",
+                    values if len(values) > 1 else values[0],
+                    negate,
+                    pool,
+                )
+            ]
+        grouped: Dict[str, List[str]] = {}
+        kinds: Dict[str, str] = {}
+        for value in alternatives:
+            kind, body = match_anchor(value.strip())
+            key = target if kind in ("contains", "exact") else target + "|" + kind
+            kinds[key] = kind
+            grouped.setdefault(key, []).append(body)
+        anchored = sorted(kind for kind in kinds.values() if kind in ("startswith", "endswith"))
+        if anchored:
+            notes.append(
+                "4.x <%s> %r is an OS_Match value: its alternatives and anchors became %s, because "
+                "writing them as one equality value produced a rule that could never match"
+                % (tag, text, ", ".join(sorted(set(kinds.values()))))
+            )
+        conditions: List[Cond] = []
+        for key, values in grouped.items():
+            conditions.append(
+                Cond(key, values if len(values) > 1 else values[0], negate, pool)
+            )
+        return conditions
 
     def _decoded_field(
         self, attrib: Dict[str, str], text: str, problems: List[str], notes: List[str]
@@ -529,6 +697,12 @@ class RuleConverter:
         name = (attrib.get("name") or "").strip()
         if not name:
             problems.append("<field> without a name attribute")
+            return None
+        if not text.strip():
+            problems.append(
+                "<field name=%r /> is empty, which meant that the field is present; 5.x has no "
+                "documented presence condition at rule level, so write this one by hand" % name
+            )
             return None
         negate = attrib.get("negate", "no").strip().lower() in {"yes", "true", "1"}
         if name in fieldmap.NOT_SEARCHABLE:
@@ -569,7 +743,48 @@ class RuleConverter:
                 "the inline (?i) group in the %s pattern was replaced by the re|i flag, which 5.x "
                 "accepts" % label
             )
+        if kind == "pcre2" and not self._java_compatible(pattern, label, problems):
+            return None
         return Cond("%s|%s" % (target, modifier), pattern, negate)
+
+    def _own_node(self, own: List[Cond]) -> Tuple:
+        """Build one rule's own conditions into a condition tree.
+
+        4.x ORed the alternatives inside a pool and ANDed everything else, which
+        one selection map cannot say. Each pool becomes its own selection per
+        modifier and the selections of a pool are ORed; the pools and the plain
+        conditions are ANDed, and a negated condition is excluded with ``not``.
+        """
+
+        positive = [condition for condition in own if not condition.negate]
+        plain = [condition for condition in positive if condition.pool is None]
+        pools: Dict[str, Dict[str, List[Cond]]] = {}
+        order: List[str] = []
+        for condition in positive:
+            if condition.pool is None:
+                continue
+            if condition.pool not in pools:
+                pools[condition.pool] = {}
+                order.append(condition.pool)
+            pools[condition.pool].setdefault(condition.key, []).append(condition)
+
+        nodes: List[Tuple] = []
+        if plain:
+            nodes.append(("leaf", [(self._selection(plain), False)]))
+        for name in order:
+            selections = [
+                ("leaf", [(self._selection(conditions), False)])
+                for conditions in pools[name].values()
+            ]
+            nodes.append(selections[0] if len(selections) == 1 else ("or", selections))
+        for condition in own:
+            if condition.negate:
+                nodes.append(("leaf", [(self._selection([condition]), True)]))
+        if not nodes:
+            return ("true",)
+        if len(nodes) == 1:
+            return nodes[0]
+        return ("and", nodes)
 
     def _node_for(
         self, rule: Rule4x, stack: Tuple[str, ...] = (), depth: int = 0
@@ -598,15 +813,7 @@ class RuleConverter:
         own = self._own_conditions(rule, problems, notes)
         parts: List[Tuple] = []
         if own:
-            # A negated condition becomes its own selection, excluded with "not".
-            pairs: List[Tuple[Dict[str, object], bool]] = []
-            positive = [condition for condition in own if not condition.negate]
-            if positive:
-                pairs.append((self._selection(positive), False))
-            for condition in own:
-                if condition.negate:
-                    pairs.append((self._selection([condition]), True))
-            parts.append(("leaf", pairs))
+            parts.append(self._own_node(own))
 
         branches: List[Tuple] = []
 

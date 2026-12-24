@@ -11,10 +11,11 @@ import sys
 from typing import Dict, List, Optional
 
 from . import TARGET_RELEASE, __version__
-from .decoders import DecoderConverter, load_decoders, root_decoder
+from .decoders import DecoderConverter, load_decoders, root_decoder, root_decoder_name
 from .fieldmap import load_field_map
 from .model import CONVERTED, UNSUPPORTED, Result
-from .report import build_json, build_markdown
+from .regexcheck import RegexChecker
+from .report import build_json, build_markdown, dedupe_titles
 from .rules import RuleConverter, load_rules
 from .yamlout import dump_stream
 
@@ -135,6 +136,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     results: List[Result] = []
     rule_files = 0
     decoder_files = 0
+    checker = RegexChecker(defer=True)
+    title_renames: List[Dict[str, str]] = []
 
     try:
         if args.rules:
@@ -160,7 +163,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                 event_integration=event_integration,
                 field_map=field_map,
                 stable_ids=args.rule_ids == "stable",
+                checker=checker,
             )
+            # Two passes over the same rules: the first records every pattern the
+            # conversion emits, so the compatibility check runs as one batch, and
+            # the second converts with the answers in hand.
+            for rule in rules:
+                converter.convert(rule)
+            checker.resolve(checker.pending)
+            checker.defer = False
             for rule in rules:
                 results.append(converter.convert(rule))
         if args.decoders:
@@ -186,7 +197,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     )
                 )
             decoder_converter = DecoderConverter(
-                decoders, stable_ids=args.rule_ids == "stable", field_map=field_map
+                decoders,
+                stable_ids=args.rule_ids == "stable",
+                field_map=field_map,
+                root_name=root_decoder_name(args.integration),
             )
             for decoder in decoders:
                 results.append(decoder_converter.convert(decoder))
@@ -205,8 +219,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 notes=[
                     "set this as the space's root decoder before promoting: 5.x loads a space "
                     "through one root decoder, which must be enabled, have no parents and live in "
-                    "the same space. A custom decoder cannot hang off a standard decoder, so a "
-                    "branch that named a stock parent has to be re-rooted here."
+                    "the same space. Every generated decoder without a 4.x parent lists this one in "
+                    "its `parents`, and a decoder that named a stock parent is attached to it too, "
+                    "because a custom decoder cannot hang off a standard decoder.",
+                    "it parses the syslog prefix (priority, timestamp, hostname, program, pid) the "
+                    "way the standard syslog decoder does and leaves the rest of the line in "
+                    "`message`, so a child that checks `$process.name` or parses `message` sees an "
+                    "event. A line with no syslog header is kept whole as `message`.",
                 ],
                 document=root,
             )
@@ -216,6 +235,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return EXIT_ERROR
 
     generated = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+
+    title_renames = dedupe_titles(results)
 
     for kind in ("rule", "decoder"):
         subset = [result for result in results if result.kind == kind]
@@ -234,6 +255,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         generated=generated,
         rule_files=rule_files,
         decoder_files=decoder_files,
+        root_name=root_decoder_name(args.integration),
+        regex_summary=checker.summary() if args.rules else None,
+        title_renames=title_renames,
     )
     _write(os.path.join(args.out, "MIGRATION-REPORT.md"), markdown)
 
@@ -246,6 +270,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         version=__version__,
         target=TARGET_RELEASE,
         generated=generated,
+        root_name=root_decoder_name(args.integration),
+        regex_summary=checker.summary() if args.rules else None,
+        title_renames=title_renames,
     )
     json_path = args.json_report or os.path.join(args.out, "migration-report.json")
     _write(json_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
@@ -261,6 +288,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             % (kind, counts["converted"], counts["needs_manual_work"], counts["unsupported"], counts["dropped"])
         )
     print("  report   %s" % os.path.join(args.out, "MIGRATION-REPORT.md"))
+    if args.rules and checker.summary()["checked"]:
+        counts = checker.summary()
+        print(
+            "  regex    %d pattern(s) checked with %s: %d pass, %d fail, %d unverified"
+            % (
+                counts["checked"],
+                counts["engine"],
+                counts["passed"],
+                counts["failed"],
+                counts["outside_subset"],
+            )
+        )
+    if title_renames:
+        print("  titles   %d repeated title(s) made unique" % len(title_renames))
     print("  rules    %s" % os.path.join(args.out, "rules"))
     if args.decoders:
         print("  decoders %s" % os.path.join(args.out, "decoders"))

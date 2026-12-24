@@ -28,7 +28,13 @@ For rules (`--rules`):
 - maps 4.x field names to Wazuh Common Schema paths (`srcip` to `source.ip`,
   `program_name` to `process.name`, and so on) and turns `negate="yes"` into the
   Sigma `selection and not filter` idiom;
-- converts `match` to `message|contains` and IP conditions to `|cidr`;
+- converts `match` to `message|contains` and IP conditions to `|cidr`. `match`
+  is OS_Match, so `^` and `$` are anchors there: `^sshd` becomes
+  `message|startswith`, `denied$` becomes `message|endswith`, and `^exact$`
+  becomes an equality value. The same applies to a named element such as
+  `<extra_data>`, which is compared with OS_Match as well. Writing the anchor as
+  part of a `contains` value produced a rule that could never match, which is
+  what a stock 4.x ruleset is full of;
 - translates `<regex>` from OS_Regex to PCRE2 where the mapping is exact: `.` and
   `\.` mean the opposite of each other, `\p` is the punctuation class, `\w` also
   covers `-` and `@`, and `\s` is only the space. It drops empty alternatives (a
@@ -36,6 +42,17 @@ For rules (`--rules`):
   into `message|contains`, turns a leading `(?i)` into the `re|i` flag, and
   reports the patterns it cannot translate instead of emitting something the
   Indexer refuses or silently widens;
+- checks every emitted regular expression against the Indexer's regex engine,
+  which is Java, not Python's `re`. With a Java runtime on the machine each
+  pattern is compiled with `java.util.regex`; without one, a documented
+  conservative subset check runs and anything outside it is reported as
+  unverified instead of assumed good. A pattern the engine refuses makes its
+  rule need manual work, with the engine's own message as the reason, instead of
+  being written as a rule the Content Manager rejects;
+- makes repeated titles unique. The Content Manager refuses a rule whose title
+  already exists, so the first rule keeps a repeated 4.x description and each
+  later one gets the 4.x rule id appended (`Windows audit failure (4.x rule
+  620002)`). Every rename is listed in the report;
 - carries `description` into `metadata.title` and `metadata.description`,
   `<mitre>` into `mitre.technique`, `<category>` / `<program_name>` into
   `logsource`, and the 4.x `<group>` names into `tags` only when they are already
@@ -61,10 +78,21 @@ For decoders (`--decoders`):
   line;
 - reports plugin decoders, first-time-seen, and anything with no 5.x
   equivalent;
-- writes a root decoder for the integration (`decoders/root-decoder.yaml`). A
-  space is loaded into the Engine through exactly one root decoder, and a custom
-  decoder cannot take a standard decoder as its parent, so set it as the space's
-  root decoder before promoting.
+- writes a root decoder for the integration (`decoders/root-decoder.yaml`) and
+  hangs the generated decoders off it, so the tree is connected: a decoder with
+  no 4.x `<parent>` lists the root in its `parents`, a decoder whose parent is in
+  the scan keeps that parent, and a decoder whose parent is a stock decoder is
+  attached to the root instead, because a custom decoder cannot hang off a
+  standard one. A space is loaded into the Engine through exactly one root
+  decoder, so set it as the space's root decoder before promoting;
+- parses the syslog prefix in the root decoder. 4.x pre-decoded the header
+  (timestamp, hostname, program name) before any decoder ran; 5.x does not, so a
+  child that checks `$process.name` and parses `message` saw nothing. The root
+  carries the standard `decoder/syslog/0` parse expressions for the RFC3164,
+  ISO8601 and `%Y:%m:%d-%H:%M:%S` shapes, maps the program name to
+  `process.name`, the hostname to `host.hostname` and the priority to
+  `log.syslog.priority`, and keeps any other line whole as `message` so no event
+  is rejected.
 
 Output, per input file:
 
@@ -135,7 +163,9 @@ A space is loaded into the Engine through exactly one root decoder: enabled, no
 parents, in the same space. Every run writes one (`decoders/root-decoder.yaml`),
 because a 4.x decoder that named a stock parent cannot be promoted on its own
 and a custom decoder cannot hang off a standard one. Set it as the space's root
-decoder before promoting, unless the space already has one.
+decoder before promoting, unless the space already has one. The generated
+decoders list it in `parents`, and it is where the syslog header is parsed, so an
+event arrives at a child decoder with `message` and `process.name` already set.
 
 ```bash
 # in CI: fail the build when a new rule needs a human
@@ -149,7 +179,7 @@ that contains one of each case. The integration is named `sshd` here.
 
 ```text
 $ wazuh5-migrate --rules tests/fixtures/rules --decoders tests/fixtures/decoders --out /tmp/final --integration sshd
-wazuh5-migrate 0.1.1 -> Wazuh 5.0
+wazuh5-migrate 0.1.2 -> Wazuh 5.0
   rules    converted 4, needs manual work 5, unsupported 1, dropped 1
   decoders converted 2, needs manual work 1, unsupported 1, dropped 0
   report   /tmp/final/MIGRATION-REPORT.md
@@ -296,6 +326,16 @@ know, so a decoder field this tool cannot map is reported, never guessed.
   migration guide, not from a full copy of the WCS field reference. A field the
   guide does not mention is reported as unknown even if it is valid; add it with
   `--field-map`.
+- **Logpar and the live Engine.** The generated decoders are checked for the
+  shape the Engine's decoder schema expects, but no logpar expression is run
+  through an Engine here, so only `logtest` proves it matches your logs. The
+  syslog prefix in the root decoder is a copy of the standard decoder's parse
+  list; if your events carry a header shape it does not cover, add an expression
+  there.
+- **Java without a runtime.** Without a JRE the regex check falls back to the
+  conservative subset, which catches the constructs the two engines read
+  differently but not every semantic difference. Install a JRE for the real
+  verdict.
 - **Upload.** It writes files. It does not call the Content Manager API, so you
   create the integration and POST the documents yourself.
 - **Rule `id`.** Wazuh assigns its own UUID when a rule is created and replaces

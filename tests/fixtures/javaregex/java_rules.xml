@@ -1,0 +1,16 @@
+<!-- Patterns the Indexer's Java engine treats differently from Python's re.
+     610001 is the stock 0220-msauth_rules.xml SID form: OS_Regex has no
+     repetition braces, so "{S-1-1-0}" is literal text and has to be escaped for
+     PCRE2, where a bare brace is a quantifier. 610002 is a PCRE2 pattern Python
+     accepts and Java refuses (an out-of-order repetition range). -->
+<group name="javaregex,">
+  <rule id="610001" level="5">
+    <regex> ID:\s+%{S-1-1-0}| ID:\s+S-1-1-0\s</regex>
+    <description>Windows SID with braces, the stock msauth form.</description>
+  </rule>
+
+  <rule id="610002" level="5">
+    <field name="user.name" type="pcre2">x{3,1}</field>
+    <description>PCRE2 pattern with an out-of-order repetition range.</description>
+  </rule>
+</group>

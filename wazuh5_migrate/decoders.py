@@ -208,10 +208,15 @@ class DecoderConverter:
         decoders: List[Decoder4x],
         stable_ids: bool = True,
         field_map: Optional[Dict[str, str]] = None,
+        root_name: Optional[str] = None,
     ) -> None:
         self.decoders = decoders
         self.stable_ids = stable_ids
         self.names = {decoder.name for decoder in decoders}
+        #: Name of the root decoder this run writes. A decoder with no 4.x
+        #: ``<parent>`` hangs off it, so the tree has one entry point that is
+        #: actually connected to the decoders below it.
+        self.root_name = root_name
         #: `--field-map` applies to decoder `<order>` names as well as to rule
         #: elements, so the user's entries are merged over the decoder table.
         self.field_map = dict(fieldmap.DECODER_FIELD_MAP)
@@ -269,16 +274,35 @@ class DecoderConverter:
         }
 
         parents = decoder.texts("parent")
-        if parents:
-            document["parents"] = ["decoder/%s/0" % parent for parent in parents]
-            for parent in parents:
-                if parent not in self.names:
-                    notes.append(
-                        "parent decoder %r is not in the scanned directories (stock decoder). A custom "
-                        "decoder cannot hang off a standard decoder in 5.x: a space is loaded through "
-                        "its own root decoder, which must live in the same space. Re-root this branch "
-                        "by hand, or point it at the root decoder this tool wrote" % parent
-                    )
+        targets: List[str] = []
+        stock_parents: List[str] = []
+        for parent in parents:
+            if parent in self.names:
+                target = "decoder/%s/0" % parent
+                if target not in targets:
+                    targets.append(target)
+            elif parent not in stock_parents:
+                stock_parents.append(parent)
+        if stock_parents:
+            if targets:
+                notes.append(
+                    "parent decoder(s) %s are not in the scanned directories (stock decoders) and were "
+                    "left out: a custom decoder cannot hang off a standard decoder in 5.x. This "
+                    "decoder keeps its other parent(s) %s"
+                    % (", ".join(repr(parent) for parent in stock_parents), ", ".join(targets))
+                )
+            elif self.root_name:
+                notes.append(
+                    "parent decoder(s) %s are not in the scanned directories (stock decoders), and a "
+                    "custom decoder cannot hang off a standard decoder in 5.x. This decoder is "
+                    "attached to the root decoder this tool wrote (%s) instead: give it a check of "
+                    "its own, because a decoder under the root sees every event"
+                    % (", ".join(repr(parent) for parent in stock_parents), self.root_name)
+                )
+        if not targets and self.root_name:
+            targets.append(self.root_name)
+        if targets:
+            document["parents"] = targets
 
         program_name = decoder.first("program_name")
         if program_name:
@@ -405,18 +429,59 @@ class DecoderConverter:
         return []
 
 
+def root_decoder_name(integration: str) -> str:
+    """The name of the root decoder this tool writes for an integration."""
+
+    slug = re.sub(r"[^a-z0-9._-]+", "-", integration.lower()).strip("-") or "integration"
+    return "decoder/%s-root/0" % slug
+
+
+#: The syslog prefix, parsed the way the standard decoder parses it.
+#:
+#: In 4.x the manager pre-decoded a syslog line before any decoder ran, so a
+#: custom decoder could test ``<program_name>`` and parse the rest of the line.
+#: 5.x has no pre-decoding stage: the raw line arrives in ``event.original`` and
+#: nothing sets ``message`` or ``process.name`` until a decoder parses them. A
+#: child decoder that checks ``$process.name`` and parses ``message`` therefore
+#: never sees an event unless its parent parsed the header first.
+#:
+#: These expressions are the standard ``decoder/syslog/0`` parse list, copied
+#: from the shipped ruleset: the standard space's ``tmp.*`` fields are
+#: ``_``-prefixed temporaries here, which a user space may write, and the program
+#: name, hostname and priority are mapped to WCS fields by the normalize block
+#: below. The last expression accepts any other line, so the root never rejects
+#: an event and no log is dropped before a child decoder sees it.
+SYSLOG_PREFIX_EXPRESSIONS = [
+    # <13>Oct 13 16:01:22 host program[pid]: message  (RFC3164, optional PRI)
+    r"<?_syslog.priority/between/</\>><event.start/%b %d %T>?<event.start/%b %d %Y %T>"
+    r"(? <_syslog.hostname/alphanumeric/.-_>)<?~/ignore/ >"
+    r"<?_syslog.program/alphanumeric/->(?[<process.pid>])<?~/ignore/ >: <message>",
+    # <13>2026-10-13T16:01:22Z host program[pid]: message
+    r"<?_syslog.priority/between/</\>><event.start/ISO8601Z>"
+    r"(? <_syslog.hostname/alphanumeric/.-_>)<?~/ignore/ >"
+    r"<?_syslog.program/alphanumeric/->(?[<process.pid>])<?~/ignore/ >: <message>",
+    # <13>2026:10:13-16:01:22 host program[pid]: message
+    r"<?_syslog.priority/between/</\>><event.start/%Y:%m:%d-%H:%M:%S> "
+    r"<_syslog.hostname/alphanumeric/.-_> <_syslog.program/alphanumeric/->(?[<process.pid>]): <message>",
+    # Oct 13 16:01:22 host program: message  (no PRI)
+    r"<event.start/SYSLOG> <_syslog.hostname/fqdn><?~/ignore/ >(?: )<message>",
+    # Any other line: keep it as the message so a decoder can still parse it.
+    r"<message>",
+]
+
+
 def root_decoder(integration: str, stable_ids: bool = True) -> Dict[str, object]:
     """A root decoder for the space, which promotion requires.
 
     Wazuh 5.0 loads a space into the Engine through exactly one root decoder:
-    it has to be enabled, have no ``parents``, and live in the same space. A 4.x
-    decoder that named a stock parent cannot be promoted on its own, and a
-    custom decoder cannot take a standard decoder as its parent, so every run
-    writes this one and the report says to set it as the space's root decoder.
+    it has to be enabled, have no ``parents``, and live in the same space. Every
+    event starts there, so the root is also where the syslog header has to be
+    parsed: without it the decoders below it check a ``process.name`` that no one
+    set and parse a ``message`` that does not exist yet, and no event reaches a
+    rule.
     """
 
-    slug = re.sub(r"[^a-z0-9._-]+", "-", integration.lower()).strip("-") or "integration"
-    name = "decoder/%s-root/0" % slug
+    name = root_decoder_name(integration)
     seed = "hades-wazuh-migrate:decoder:root:%s" % integration
     ident = str(uuid.uuid5(uuid.NAMESPACE_URL, seed)) if stable_ids else str(uuid.uuid4())
     return {
@@ -426,12 +491,29 @@ def root_decoder(integration: str, stable_ids: bool = True) -> Dict[str, object]
         "metadata": {
             "title": "%s root decoder" % integration,
             "description": (
-                "Root decoder for the %s integration: the entry point of the decoder tree. "
-                "Set it as the space's root decoder before promoting." % integration
+                "Root decoder for the %s integration: the entry point of the decoder tree. It parses "
+                "the syslog prefix into event.start, message and process.name the way the standard "
+                "syslog decoder does, and leaves any other line as message. Set it as the space's "
+                "root decoder before promoting." % integration
             ),
             "author": "migrated by wazuh5-migrate",
             "compatibility": ["Wazuh 5.0"],
         },
-        # A root decoder accepts every event; the child decoders narrow it down.
+        # The root accepts every event; the children narrow it down.
         "check": [{"event.original": "exists()"}],
+        "parse|event.original": list(SYSLOG_PREFIX_EXPRESSIONS),
+        "normalize": [
+            {
+                "check": [{"_syslog.program": "exists()"}],
+                "map": [{"process.name": "$_syslog.program"}],
+            },
+            {
+                "check": [{"_syslog.hostname": "exists()"}],
+                "map": [{"host.hostname": "$_syslog.hostname"}],
+            },
+            {
+                "check": [{"_syslog.priority": "exists()"}],
+                "map": [{"log.syslog.priority": "$_syslog.priority"}],
+            },
+        ],
     }

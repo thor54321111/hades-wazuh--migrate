@@ -1,0 +1,54 @@
+<!-- 4.x <match> is OS_Match, where ^, $, | and ! are the only syntax. A value
+     that starts with ^ is an anchored prefix, not the literal string "^sshd";
+     emitting it as a contains or an equality value produced a rule that could
+     never match. These five rules pin each shape. -->
+<group name="anchors,">
+  <rule id="600001" level="5">
+    <match>^sshd</match>
+    <description>Anchored prefix.</description>
+  </rule>
+
+  <rule id="600002" level="5">
+    <match>^exact value$</match>
+    <description>Anchored whole value.</description>
+  </rule>
+
+  <rule id="600003" level="5">
+    <match>^alpha|^beta</match>
+    <description>Two anchored prefixes.</description>
+  </rule>
+
+  <rule id="600004" level="5">
+    <match>denied$</match>
+    <description>Anchored suffix.</description>
+  </rule>
+
+  <rule id="600005" level="5">
+    <match>^start|middle</match>
+    <description>One anchored and one plain alternative.</description>
+  </rule>
+
+  <!-- A named element is compared with OS_Match too, so the anchor counts here
+       as well: 0230-ms-se_rules.xml uses <extra_data>^Microsoft Antimalware. -->
+  <rule id="600006" level="5">
+    <extra_data>^Microsoft Antimalware</extra_data>
+    <description>Anchored extra_data value.</description>
+  </rule>
+  <!-- 0220-msauth and 0575-win-base write values like this: OS_Match
+       alternatives inside one element, which are alternatives of each other. -->
+  <rule id="600007" level="5">
+    <id>^632$|^4728$</id>
+    <description>Alternatives inside one named element.</description>
+  </rule>
+
+  <rule id="600008" level="5">
+    <status>^NOTICE|INFO</status>
+    <description>One anchored and one plain alternative in a named element.</description>
+  </rule>
+
+  <rule id="600009" level="5">
+    <id>^632$|^4728$</id>
+    <user>root</user>
+    <description>Alternatives that have to hold together with another element.</description>
+  </rule>
+</group>

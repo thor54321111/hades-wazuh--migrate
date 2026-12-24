@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from .model import CONVERTED, DROPPED, NEEDS_WORK, STATUS_LABELS, UNSUPPORTED, Result
 
@@ -29,8 +29,56 @@ BEHAVIOUR_NOTES = [
     "4.x group names are not Sigma tags. Only groups already shaped as `namespace.name` are kept in "
     "`tags`; the rest are named in this report, because the Content Manager refuses a tag with no dot.",
     "A space is loaded into the Engine through one root decoder (enabled, no parents, same space). "
-    "This run writes one for the integration; set it as the space's root decoder before promoting.",
+    "This run writes one for the integration, hangs every generated decoder off it, and parses the "
+    "syslog prefix there; set it as the space's root decoder before promoting.",
+    "4.x `<match>` is OS_Match, where `^` and `$` are anchors. They are kept as `startswith`, "
+    "`endswith` or an exact value; emitting the anchor as part of a `contains` value produced rules "
+    "that could never match.",
+    "A regex is validated by the Indexer's Java engine, not by Python's. Every emitted pattern is "
+    "compiled with `java.util.regex` when a Java runtime is available, and against a documented "
+    "conservative subset when it is not; a pattern that fails makes its rule need manual work instead "
+    "of being written as a rule the Content Manager refuses.",
+    "The Content Manager refuses a second rule with an existing title. Repeated 4.x descriptions are "
+    "made unique by appending the 4.x rule id, and every rename is listed in this report.",
 ]
+
+
+def dedupe_titles(results: List[Result]) -> List[Dict[str, str]]:
+    """Make every written rule title unique, and say what was renamed.
+
+    The Content Manager rejects a rule whose ``metadata.title`` already exists, so
+    a stock ruleset (which repeats descriptions such as "Windows audit failure") is
+    refused part way through an import. The first rule keeps its title; each later
+    one gets the 4.x rule id appended, which is readable and does not change when
+    the ruleset is scanned again.
+    """
+
+    taken: Dict[str, str] = {}
+    renames: List[Dict[str, str]] = []
+    for result in results:
+        if result.kind != "rule" or result.document is None:
+            continue
+        metadata = result.document.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        title = str(metadata.get("title") or "")
+        if not title:
+            continue
+        if title not in taken:
+            taken[title] = result.ident
+            continue
+        candidate = "%s (4.x rule %s)" % (title, result.ident)
+        counter = 2
+        while candidate in taken:
+            candidate = "%s (4.x rule %s, %d)" % (title, result.ident, counter)
+            counter += 1
+        taken[candidate] = result.ident
+        metadata["title"] = candidate
+        renames.append(
+            {"id": result.ident, "source": result.source, "from": title, "to": candidate}
+        )
+        result.title = candidate
+    return renames
 
 
 def _counts(results: List[Result]) -> Dict[str, Dict[str, int]]:
@@ -101,6 +149,9 @@ def build_markdown(
     rule_files: int,
     decoder_files: int,
     event_integration: str = "",
+    root_name: str = "",
+    regex_summary: Optional[Dict[str, object]] = None,
+    title_renames: Optional[List[Dict[str, str]]] = None,
 ) -> str:
     rules = [result for result in results if result.kind == "rule"]
     decoders = [result for result in results if result.kind == "decoder"]
@@ -152,6 +203,60 @@ def build_markdown(
         lines.append("Everything converted without open questions.")
     lines.append("")
 
+    if regex_summary is not None:
+        lines.append("## Regex compatibility")
+        lines.append("")
+        lines.append(
+            "The Indexer validates every rule pattern with the JVM's regex engine, which refuses some "
+            "patterns that pass Python's `re` (the stock 4.14 ruleset has 42 of them, all the "
+            "`%{S-1-5-21...}` SID forms of `0220-msauth_rules.xml`). Each emitted pattern was checked "
+            "with " + str(regex_summary["engine"]) + "."
+        )
+        lines.append("")
+        lines.append("| Result | Patterns |")
+        lines.append("|---|---|")
+        lines.append("| Pass | %d |" % regex_summary["passed"])
+        lines.append("| Refused, so the rule needs manual work | %d |" % regex_summary["failed"])
+        lines.append(
+            "| Outside the conservative subset, needs a check by hand | %d |"
+            % regex_summary["outside_subset"]
+        )
+        lines.append("| Checked | %d |" % regex_summary["checked"])
+        lines.append("")
+        if not regex_summary["java"]:
+            lines.append(
+                "No Java runtime was found, so the conservative subset check ran instead. It accepts "
+                "plain literals, `.`, character classes, groups, alternation, `^` and `$`, the escapes "
+                "`\\d \\D \\w \\W \\s \\S \\b \\B \\t \\n \\r \\f \\xHH`, lookaround and the "
+                "quantifiers `* + ? {n} {n,} {n,m}`; anything else (a `{` that is not a repetition, "
+                "`(?P<name>...)`, `(?#...)`, POSIX classes, `\\p{...}`, `\\Q...\\E`, `\\v`, `\\z`, "
+                "`\\G`) is reported as unverified rather than assumed good. Install a JRE and rerun to "
+                "check every pattern with the real engine."
+            )
+            lines.append("")
+
+    if title_renames:
+        lines.append("## Titles made unique")
+        lines.append("")
+        lines.append(
+            "The Content Manager refuses a rule whose title already exists, so %d rule(s) whose 4.x "
+            "description repeated an earlier one were renamed: the first rule keeps the title and "
+            "each later one gets the 4.x rule id appended. Renaming is stable across runs because the "
+            "scan order is fixed." % len(title_renames)
+        )
+        lines.append("")
+        lines.append("| Rule | Source | Title written |")
+        lines.append("|---|---|---|")
+        for rename in title_renames:
+            suffix = " (4.x rule %s)" % rename["id"]
+            written = rename["to"]
+            body = written[: -len(suffix)] if written.endswith(suffix) else written
+            if len(body) > 90:
+                body = body[:87] + "..."
+            title = (body + suffix).replace("|", "\\|")
+            lines.append("| %s | %s | %s |" % (rename["id"], rename["source"], title))
+        lines.append("")
+
     lines.append("## Rules")
     lines.append("")
     if rules:
@@ -190,8 +295,15 @@ def build_markdown(
     )
     lines.append(
         "2. Set the root decoder: promote needs one per space, enabled, with no parents and in the "
-        "same space. Use the root decoder this run wrote (`decoders/root-decoder.yaml`) unless the "
-        "space already has one."
+        "same space. Use the root decoder this run wrote%s unless the space already has one. It "
+        "parses the syslog prefix into `message`, `process.name`, `host.hostname` and "
+        "`event.start`, and every generated decoder lists it in `parents`, so the tree is "
+        "connected and events reach the decoders below it."
+        % (
+            " (`decoders/root-decoder.yaml`, `%s`)" % root_name
+            if root_name
+            else " (`decoders/root-decoder.yaml`)"
+        )
     )
     lines.append(
         "3. Create each rule with `POST /_plugins/_content_manager/rules` and "
@@ -214,6 +326,9 @@ def build_json(
     target: str,
     generated: str,
     event_integration: str = "",
+    root_name: str = "",
+    regex_summary: Optional[Dict[str, object]] = None,
+    title_renames: Optional[List[Dict[str, str]]] = None,
 ) -> dict:
     summary = _counts(results)
     return {
@@ -223,8 +338,11 @@ def build_json(
         "generated": generated,
         "integration": integration,
         "event_integration": event_integration or integration,
+        "root_decoder": root_name or None,
         "inputs": {"rules": rules_dir, "decoders": decoders_dir or None},
         "summary": summary,
+        "regex_check": regex_summary,
+        "title_renames": title_renames or [],
         "attention_required": any(result.needs_attention for result in results),
         "results": [result.as_dict() for result in results],
     }

@@ -1,0 +1,22 @@
+<!-- The three ways a 4.x decoder can sit in the tree, so the generated YAML can
+     be checked for a connected chain: no parent at all, a parent in the same
+     scan, and a parent that is a stock decoder (which a custom space cannot use). -->
+<decoder name="app-top">
+  <program_name>app-top</program_name>
+  <prematch>^user=</prematch>
+  <regex>^user=(\S+) action=(\S+)$</regex>
+  <order>user, action</order>
+</decoder>
+
+<decoder name="app-child">
+  <parent>app-top</parent>
+  <regex>^done (\S+)$</regex>
+  <order>status</order>
+</decoder>
+
+<decoder name="sshd-extra">
+  <parent>sshd</parent>
+  <prematch>^Accepted </prematch>
+  <regex>^Accepted (\S+) for (\S+) from (\S+)$</regex>
+  <order>action, user, srcip</order>
+</decoder>

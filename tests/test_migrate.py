@@ -478,5 +478,273 @@ class RegexEdgeCaseTest(unittest.TestCase):
         self.assertIn("source.ip|re: '^10.0.0.\\d+$'", self.yaml)
 
 
+class SecondReviewFixTest(unittest.TestCase):
+    """Regression tests for the four findings of the v0.1.1 retest.
+
+    The fixtures are shaped after the stock 4.14 ruleset: 0220-msauth's SID
+    pattern with literal braces, a repeated description as in 0580-win-security,
+    anchored <match> values, and the three ways a 4.x decoder can sit in the tree.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.paths = {}
+        cls.out = {}
+        cls.data = {}
+        for name in ("anchors", "javaregex", "titles"):
+            out = tempfile.mkdtemp(prefix="wazuh5-migrate-%s-" % name)
+            proc = run("--rules", os.path.join(FIXTURES, name), "--out", out, "--integration", name)
+            cls.paths[name] = proc
+            cls.out[name] = out
+            with open(os.path.join(out, "migration-report.json"), encoding="utf-8") as handle:
+                cls.data[name] = json.load(handle)
+        with open(
+            os.path.join(cls.out["anchors"], "rules", "anchored_rules.yaml"), encoding="utf-8"
+        ) as handle:
+            cls.anchors_yaml = handle.read()
+        with open(os.path.join(cls.out["titles"], "rules", "duplicate_titles.yaml"), encoding="utf-8") as handle:
+            cls.titles_yaml = handle.read()
+        with open(os.path.join(cls.out["titles"], "MIGRATION-REPORT.md"), encoding="utf-8") as handle:
+            cls.titles_report = handle.read()
+        with open(os.path.join(cls.out["javaregex"], "MIGRATION-REPORT.md"), encoding="utf-8") as handle:
+            cls.java_report = handle.read()
+
+        cls.decoders_out = tempfile.mkdtemp(prefix="wazuh5-migrate-decoderroot-")
+        cls.decoders_proc = run(
+            "--decoders",
+            os.path.join(FIXTURES, "decoderroot"),
+            "--out",
+            cls.decoders_out,
+            "--integration",
+            "decoderroot",
+        )
+        with open(
+            os.path.join(cls.decoders_out, "decoders", "decoders.yaml"), encoding="utf-8"
+        ) as handle:
+            cls.decoders_yaml = handle.read()
+        with open(
+            os.path.join(cls.decoders_out, "decoders", "root-decoder.yaml"), encoding="utf-8"
+        ) as handle:
+            cls.root_yaml = handle.read()
+        with open(
+            os.path.join(cls.decoders_out, "MIGRATION-REPORT.md"), encoding="utf-8"
+        ) as handle:
+            cls.decoders_report = handle.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        for path in list(cls.out.values()) + [cls.decoders_out]:
+            shutil.rmtree(path, ignore_errors=True)
+
+    @staticmethod
+    def _blocks(text):
+        return [block for block in text.split("---") if block.strip()]
+
+    def _result(self, name, ident):
+        for item in self.data[name]["results"]:
+            if item["id"] == ident:
+                return item
+        raise AssertionError("%s is not in the %s report" % (ident, name))
+
+    # 1. The root decoder is the parent of the generated decoders, and it parses
+    #    the syslog prefix so an event has a message and a program name at all.
+    def test_a_decoder_without_a_parent_hangs_off_the_generated_root(self):
+        self.assertIn(
+            "parents:\n  - decoder/decoderroot-root/0\ncheck: '$process.name == ''app-top'''",
+            self.decoders_yaml,
+        )
+
+    def test_a_local_parent_chain_is_kept(self):
+        self.assertIn("parents:\n  - decoder/app-top/0", self.decoders_yaml)
+
+    def test_a_stock_parent_is_replaced_by_the_root(self):
+        # A custom decoder cannot hang off a standard decoder, so sshd-extra is
+        # attached to the root and the report says why.
+        start = self.decoders_yaml.index("name: decoder/sshd-extra/0")
+        block = self.decoders_yaml[start:].split("---")[0]
+        self.assertIn("decoder/decoderroot-root/0", block)
+        self.assertNotIn("decoder/sshd/0", block)
+        self.assertIn("attached to the root decoder this tool wrote", self.decoders_report)
+
+    def test_every_generated_decoder_names_a_parent(self):
+        for block in self._blocks(self.decoders_yaml):
+            self.assertIn("parents:", block, block[:120])
+
+    def test_the_root_parses_the_syslog_prefix(self):
+        self.assertIn("parse|event.original:", self.root_yaml)
+        self.assertIn("<event.start/SYSLOG>", self.root_yaml)
+        self.assertIn("(?[<process.pid>])", self.root_yaml)
+        self.assertIn("<_syslog.program/alphanumeric/->", self.root_yaml)
+        # The program name and hostname become WCS fields, and a line with no
+        # header is still kept whole so no event is rejected.
+        self.assertIn("process.name: '$_syslog.program'", self.root_yaml)
+        self.assertIn("host.hostname: '$_syslog.hostname'", self.root_yaml)
+        self.assertIn("  - '<message>'\n", self.root_yaml)
+        self.assertNotIn("parents:", self.root_yaml)
+
+    # 2. Anchored <match> values.
+    def test_an_anchored_match_becomes_startswith(self):
+        self.assertIn("message|startswith: sshd", self.anchors_yaml)
+        self.assertNotIn("'^sshd'", self.anchors_yaml)
+        self.assertNotIn("contains: '^sshd'", self.anchors_yaml)
+
+    def test_an_anchored_whole_value_becomes_an_exact_match(self):
+        self.assertIn("message: exact value", self.anchors_yaml)
+
+    def test_an_anchored_suffix_becomes_endswith(self):
+        self.assertIn("message|endswith: denied", self.anchors_yaml)
+
+    def test_every_alternative_of_an_anchored_match_keeps_its_anchor(self):
+        block = self._blocks(self.anchors_yaml)[2]
+        self.assertIn("message|startswith:", block)
+        self.assertIn("  - alpha", block)
+        self.assertIn("  - beta", block)
+
+    def test_mixed_anchors_become_two_selections_that_are_ored(self):
+        block = self._blocks(self.anchors_yaml)[4]
+        self.assertIn("message|startswith: start", block)
+        self.assertIn("message|contains: middle", block)
+        self.assertIn("(selection or selection_2) and selection_integration", block)
+
+    def test_an_anchored_named_element_becomes_startswith(self):
+        # <extra_data> maps to message and is compared with OS_Match, so its
+        # anchor has to survive the same way a <match> anchor does.
+        self.assertIn("message|startswith: Microsoft Antimalware", self.anchors_yaml)
+        self.assertNotIn("'^Microsoft Antimalware'", self.anchors_yaml)
+
+    def test_alternatives_inside_a_named_element_stay_alternatives(self):
+        block = self._blocks(self.anchors_yaml)[6]
+        self.assertIn("event.code:", block)
+        self.assertIn("  - '632'", block)
+        self.assertIn("  - '4728'", block)
+        self.assertNotIn("$", block)
+
+    def test_a_mixed_named_element_splits_by_anchor(self):
+        block = self._blocks(self.anchors_yaml)[7]
+        self.assertIn("event.outcome|startswith: NOTICE", block)
+        self.assertIn("event.outcome: INFO", block)
+        self.assertIn("(selection or selection_2)", block)
+
+    def test_alternatives_and_another_element_are_anded(self):
+        # The two exact alternatives share one key, so they stay one selection
+        # with a list value (an OR in Sigma) and the other element is ANDed.
+        block = self._blocks(self.anchors_yaml)[8]
+        self.assertIn("user.name: root", block)
+        self.assertIn("condition: '(selection and selection_2) and selection_integration'", block)
+        self.assertIn("  - '632'", block)
+        self.assertIn("  - '4728'", block)
+
+    # 3. The Indexer's Java regex engine.
+    def test_a_literal_brace_is_escaped_for_the_java_engine(self):
+        rule = self._result("javaregex", "610001")
+        self.assertEqual(rule["status"], "converted")
+        with open(
+            os.path.join(self.out["javaregex"], "rules", "java_rules.yaml"), encoding="utf-8"
+        ) as handle:
+            text = handle.read()
+        self.assertIn("message|re: 'ID: +%\\{S-1-1-0\\}| ID: +S-1-1-0 '", text)
+        self.assertTrue(any("used braces" in note for note in rule["notes"]))
+
+    def test_the_report_counts_the_pattern_check(self):
+        summary = self.data["javaregex"]["regex_check"]
+        self.assertEqual(summary["checked"], summary["passed"] + summary["failed"] + summary["outside_subset"])
+        self.assertGreaterEqual(summary["checked"], 2)
+        self.assertIn("## Regex compatibility", self.java_report)
+
+    def test_a_pattern_java_refuses_makes_the_rule_need_work(self):
+        rule = self._result("javaregex", "610002")
+        self.assertEqual(rule["status"], "needs_manual_work")
+        # With a Java runtime the reason is the engine's own message; without one
+        # the conservative subset refuses the same pattern, and the reason says so.
+        self.assertTrue(
+            any(
+                "Java regex engine" in reason or "conservative Java-compatibility subset" in reason
+                for reason in rule["reasons"]
+            ),
+            rule["reasons"],
+        )
+
+    def test_the_subset_check_refuses_a_literal_brace(self):
+        sys.path.insert(0, ROOT)
+        from wazuh5_migrate.regexcheck import _subset_reason
+
+        self.assertIsNotNone(_subset_reason("ID: +%{S-1-1-0}"))
+        self.assertIsNone(_subset_reason("ID: +%\\{S-1-1-0\\}"))
+        self.assertIsNone(_subset_reason("a{2,3}"))
+        self.assertIsNotNone(_subset_reason("[[:alpha:]]"))
+        self.assertIsNotNone(_subset_reason("x{3,1}"))
+
+    def test_without_java_the_subset_check_takes_over(self):
+        # In-process, so the Java lookup can be disabled: the documented fallback
+        # has to report the pattern rather than assume it is fine.
+        sys.path.insert(0, ROOT)
+        import contextlib
+        import io
+
+        from wazuh5_migrate import cli, regexcheck
+
+        original = regexcheck.shutil.which
+        regexcheck.shutil.which = lambda name: None
+        out = tempfile.mkdtemp(prefix="wazuh5-migrate-nojava-")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main(
+                    ["--rules", os.path.join(FIXTURES, "javaregex"), "--out", out, "--integration", "nojava"]
+                )
+            self.assertEqual(code, 1)
+            with open(os.path.join(out, "migration-report.json"), encoding="utf-8") as handle:
+                data = json.load(handle)
+            self.assertFalse(data["regex_check"]["java"])
+            self.assertIn("conservative subset", data["regex_check"]["engine"])
+            rule = [item for item in data["results"] if item["id"] == "610002"][0]
+            self.assertEqual(rule["status"], "needs_manual_work")
+            self.assertTrue(
+                any("conservative Java-compatibility subset" in reason for reason in rule["reasons"]),
+                rule["reasons"],
+            )
+        finally:
+            regexcheck.shutil.which = original
+            shutil.rmtree(out, ignore_errors=True)
+
+    def test_osregex_braces_are_literals(self):
+        sys.path.insert(0, ROOT)
+        from wazuh5_migrate.rules import osregex_to_pcre
+
+        pattern, problems = osregex_to_pcre("ID: +%{S-1-1-0}")
+        self.assertEqual(problems, [])
+        self.assertEqual(pattern, "ID: +%\\{S-1-1-0\\}")
+
+    def test_java_refuses_a_brace_that_python_reads_as_literal(self):
+        sys.path.insert(0, ROOT)
+        from wazuh5_migrate.regexcheck import JAVA_FAIL, RegexChecker
+
+        checker = RegexChecker()
+        if not checker.java_usable:
+            self.skipTest("no Java runtime")
+        self.assertEqual(checker.check("ID: +%{S-1-1-0}").status, JAVA_FAIL)
+        self.assertTrue(checker.check("ID: +%\\{S-1-1-0\\}").ok)
+
+    # 4. Duplicate titles.
+    def test_a_repeated_title_is_made_unique_with_the_rule_id(self):
+        self.assertIn("title: Windows audit failure\n", self.titles_yaml)
+        self.assertIn("title: Windows audit failure (4.x rule 620002)", self.titles_yaml)
+        self.assertIn("title: Windows audit failure (4.x rule 620003)", self.titles_yaml)
+
+    def test_every_written_title_is_unique(self):
+        titles = [
+            line.split("title: ", 1)[1]
+            for line in self.titles_yaml.splitlines()
+            if line.startswith("  title: ")
+        ]
+        self.assertEqual(len(titles), len(set(titles)), titles)
+
+    def test_the_renames_are_listed_in_the_report_and_the_json(self):
+        renames = self.data["titles"]["title_renames"]
+        self.assertEqual([item["id"] for item in renames], ["620002", "620003"])
+        self.assertEqual(renames[0]["from"], "Windows audit failure")
+        self.assertIn("## Titles made unique", self.titles_report)
+        self.assertIn("| 620002 |", self.titles_report)
+
+
 if __name__ == "__main__":
     unittest.main()
