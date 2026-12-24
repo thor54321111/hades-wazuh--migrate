@@ -8,7 +8,7 @@ The conversion rules in this package follow Wazuh's own migration documentation:
 * https://wazuh.github.io/wazuh-indexer-plugins/ref/modules/ruleset-management/rules.html
 """
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 
 #: The release whose format this tool writes.
 TARGET_RELEASE = "Wazuh 5.0"

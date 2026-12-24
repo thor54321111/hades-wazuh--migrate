@@ -72,6 +72,11 @@ For decoders (`--decoders`):
 - turns `<program_name>` into `check: $process.name == '...'`;
 - turns `<regex>` plus `<order>` into a `parse|message` logpar expression, but
   only when the pattern is made of plain capture groups and literal text;
+- uses `<prematch>` as the literal anchor of that expression, and writes it only
+  when the `<regex>` does not already start with the same text. 4.x matched the
+  prematch and the regex as two separate patterns, so decoders (stock ones
+  included) often repeat the text; writing both into one logpar expression
+  required it twice, and the generated decoder could never match;
 - maps 4.x decoder field names to WCS paths, and uses `_`-prefixed temporary
   fields for names it cannot map. The same `--field-map` file extends this table
   as well as the rule one, so a name in `<order>` can be mapped from the command
@@ -179,7 +184,7 @@ that contains one of each case. The integration is named `sshd` here.
 
 ```text
 $ wazuh5-migrate --rules tests/fixtures/rules --decoders tests/fixtures/decoders --out /tmp/final --integration sshd
-wazuh5-migrate 0.1.2 -> Wazuh 5.0
+wazuh5-migrate 0.1.3 -> Wazuh 5.0
   rules    converted 4, needs manual work 5, unsupported 1, dropped 1
   decoders converted 2, needs manual work 1, unsupported 1, dropped 0
   report   /tmp/final/MIGRATION-REPORT.md

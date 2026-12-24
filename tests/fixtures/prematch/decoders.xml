@@ -1,0 +1,24 @@
+<!-- 4.x matched <prematch> and <regex> as two separate patterns over the same
+     log, so a decoder is free to repeat the prematch text at the start of its
+     regex. Both shapes below are stock: 0140-kernel's apparmor and
+     0180-openbsd's smtpd-client. The third is the shape where the prematch is
+     only the anchor and the text has to stay in the parse expression. -->
+<decoder name="apparmor">
+  <program_name>kernel</program_name>
+  <prematch>apparmor=</prematch>
+  <regex>apparmor="(\S+)" operation="(\S+)"</regex>
+  <order>apparmor, operation</order>
+</decoder>
+
+<decoder name="smtpd-client">
+  <parent>smtpd</parent>
+  <prematch>^client</prematch>
+  <regex>^client (\S+)</regex>
+  <order>srcip</order>
+</decoder>
+
+<decoder name="kv">
+  <prematch>^user=</prematch>
+  <regex>(\S+) action=(\S+)$</regex>
+  <order>user, action</order>
+</decoder>

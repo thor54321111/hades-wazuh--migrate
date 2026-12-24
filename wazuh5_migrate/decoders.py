@@ -194,6 +194,22 @@ def _tokenize_regex(pattern: str) -> Optional[List[Tuple[str, str]]]:
     return tokens
 
 
+def _leading_literal(tokens: List[Tuple[str, str]]) -> str:
+    """The literal text a token list requires before its first capture group.
+
+    A ``<prematch>`` and a ``<regex>`` that starts with the same text describe
+    the same characters at the same offset, so the leading literal is what says
+    whether the prematch is already part of the expression.
+    """
+
+    text = ""
+    for kind, value in tokens:
+        if kind != "literal":
+            break
+        text += value
+    return text
+
+
 def _logpar_literal(text: str) -> Optional[str]:
     """A literal is safe in logpar when it has no logpar metacharacters."""
 
@@ -344,6 +360,19 @@ class DecoderConverter:
                         % (len(groups), len(fields))
                     )
                 else:
+                    # 4.x matched the prematch and the regex as two separate
+                    # patterns over the same log, so a decoder is free to repeat
+                    # the prematch text at the start of its regex (stock and
+                    # hand-written decoders both do). Pasting the two together
+                    # would then require that text twice, so the prematch is
+                    # only written when the regex does not already start with it.
+                    if prefix and _leading_literal(tokens).replace("\\", "").startswith(prefix):
+                        notes.append(
+                            "prematch %r is already the start of <regex>, so it is not repeated in the "
+                            "parse expression: 4.x matched the two separately, and writing both would "
+                            "require the text twice" % prematch
+                        )
+                        prefix = ""
                     expression = self._expression(tokens, fields, notes, problems)
                     if expression is not None:
                         parse_lines.append(prefix + expression if prefix else expression)

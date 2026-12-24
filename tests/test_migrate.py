@@ -746,5 +746,85 @@ class SecondReviewFixTest(unittest.TestCase):
         self.assertIn("| 620002 |", self.titles_report)
 
 
+class PrematchRepeatTest(unittest.TestCase):
+    """A <prematch> that repeats the start of the <regex> is written once.
+
+    4.x matched the prematch and the regex as two separate patterns over the
+    same log, so a decoder may repeat the prematch text at the start of its
+    regex. Pasting both into one logpar expression made the text appear twice,
+    so the generated decoder could never match. The stock 4.14.2 ruleset has
+    six decoders shaped like this (0140-kernel's apparmor, 0180-openbsd's
+    smtpd-client, 0220-postfix's postfix-too-many-errors and others).
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.out = tempfile.mkdtemp(prefix="wazuh5-migrate-prematch-")
+        cls.proc = run(
+            "--decoders",
+            os.path.join(FIXTURES, "prematch"),
+            "--out",
+            cls.out,
+            "--integration",
+            "prematch",
+        )
+        with open(os.path.join(cls.out, "decoders", "decoders.yaml"), encoding="utf-8") as handle:
+            cls.decoders_yaml = handle.read()
+        with open(os.path.join(cls.out, "MIGRATION-REPORT.md"), encoding="utf-8") as handle:
+            cls.report = handle.read()
+        with open(os.path.join(cls.out, "migration-report.json"), encoding="utf-8") as handle:
+            cls.data = json.load(handle)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.out, ignore_errors=True)
+
+    @staticmethod
+    def _blocks(text):
+        return [block for block in text.split("---") if block.strip()]
+
+    def _parse_line(self, name):
+        for block in self._blocks(self.decoders_yaml):
+            if "name: decoder/%s/0" % name not in block:
+                continue
+            lines = block.splitlines()
+            for index, line in enumerate(lines):
+                if line.startswith("parse|message:"):
+                    return lines[index + 1][4:].strip().strip("'")
+        raise AssertionError("no parse expression for %s" % name)
+
+    # The reported bug: the prematch text appeared twice.
+    def test_a_prematch_the_regex_already_starts_with_is_not_written_twice(self):
+        self.assertTrue(self._parse_line("apparmor").startswith('apparmor="<'), self._parse_line("apparmor"))
+        self.assertEqual(self._parse_line("smtpd-client"), "client <source.ip>")
+        self.assertNotIn("apparmor=apparmor", self.decoders_yaml)
+        self.assertNotIn("clientclient", self.decoders_yaml)
+
+    # The other half of the fix: the normal case must keep the prematch.
+    def test_a_prematch_the_regex_does_not_start_with_is_still_written(self):
+        self.assertEqual(self._parse_line("kv"), "user=<user.name> action=<event.action>")
+
+    def test_no_parse_expression_repeats_its_own_prematch(self):
+        from wazuh5_migrate.decoders import load_decoders
+
+        decoders, errors = load_decoders(os.path.join(FIXTURES, "prematch"))
+        self.assertEqual(errors, [])
+        checked = 0
+        for decoder in decoders:
+            prematch = decoder.first("prematch")
+            if not prematch or not decoder.first("regex"):
+                continue
+            text = prematch[1:] if prematch.startswith("^") else prematch
+            text = text.replace("\\", "")
+            self.assertFalse(self._parse_line(decoder.name).startswith(text + text), decoder.name)
+            checked += 1
+        self.assertEqual(checked, 3)
+
+    def test_the_report_says_why_the_prematch_is_written_once(self):
+        self.assertIn("is already the start of <regex>", self.report)
+        statuses = [item["status"] for item in self.data["results"] if item["id"] != "decoder/prematch-root/0"]
+        self.assertEqual(statuses, ["converted", "converted", "converted"])
+
+
 if __name__ == "__main__":
     unittest.main()
