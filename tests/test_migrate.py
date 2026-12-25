@@ -826,5 +826,86 @@ class PrematchRepeatTest(unittest.TestCase):
         self.assertEqual(statuses, ["converted", "converted", "converted"])
 
 
+class PrematchOnlyTest(unittest.TestCase):
+    def _convert(self, xml):
+        from wazuh5_migrate.decoders import DecoderConverter, parse_decoder_file
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "decoders.xml")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write('<decoder name="sample">' + xml + "</decoder>")
+            decoders = parse_decoder_file(path, "decoders.xml")
+        return DecoderConverter(decoders).convert(decoders[0])
+
+    def test_filter_only_prefix_has_a_check_and_no_parse(self):
+        from wazuh5_migrate.yamlout import dump
+
+        result = self._convert('<prematch type="pcre2">^login: </prematch>')
+        self.assertEqual(result.status, "converted")
+        self.assertTrue(result.document["enabled"])
+        self.assertNotIn("parse|message", result.document)
+        self.assertIn("check: 'starts_with($message, ''login: '')'\n", dump(result.document))
+
+    def test_literal_alternatives_keep_their_own_anchors_and_are_ored(self):
+        result = self._convert('<prematch>^100|200$|^300$|400|^500\\|</prematch>')
+        self.assertEqual(result.document["check"],
+                         "starts_with($message, '100') OR ends_with($message, '200') OR "
+                         "$message == '300' OR contains($message, '400') OR starts_with($message, '500|')")
+
+    def test_osregex_prefix_preserves_ascii_case_folding(self):
+        import re
+
+        result = self._convert('<prematch>^wazuh:</prematch>')
+        pattern = "^[wW][aA][zZ][uU][hH]:"
+        self.assertEqual(result.document["check"], "regex_match($message, '%s')" % pattern)
+        self.assertIsNotNone(re.search(pattern, 'Wazuh: event'))
+        self.assertIsNone(re.search(pattern, 'not a wazuh: event'))
+        self.assertIsNone(re.search(pattern, 'waZuh unrelated'))
+
+    def test_repeated_parts_are_concatenated_and_program_name_is_anded(self):
+        result = self._convert('<program_name>^123$</program_name>'
+                               '<prematch>^10|</prematch><prematch>20$</prematch>')
+        self.assertEqual(result.document["check"],
+                         "($process.name == '123') AND (starts_with($message, '10') OR ends_with($message, '20'))")
+
+    def test_pcre2_end_anchor_also_accepts_a_single_final_newline(self):
+        result = self._convert('<prematch type="pcre2">^end$</prematch>')
+        self.assertEqual(result.document["check"], r"regex_match($message, '^end\\n?$')")
+
+    def test_a_literal_parenthesis_stays_inside_the_check_argument(self):
+        result = self._convert(r'<prematch type="pcre2">^id\):</prematch>')
+        self.assertEqual(result.document["check"], "exists($message) AND starts_with($message, 'id):')")
+
+    def test_literal_quotes_and_backslashes_survive_expression_escaping(self):
+        from wazuh5_migrate.yamlout import dump
+
+        result = self._convert(r"<prematch type='pcre2'>^it's\\</prematch>")
+        self.assertEqual(result.document["check"], r"starts_with($message, 'it\'s\\')")
+        self.assertIn(r"check: 'starts_with($message, ''it\''s\\'')'", dump(result.document))
+
+    def test_osregex_fixed_digit_atoms_and_empty_program_name(self):
+        result = self._convert(r'<program_name/><prematch>^\d\d: </prematch>')
+        self.assertEqual(result.status, "converted")
+        self.assertEqual(result.document["check"], "regex_match($message, '^[0-9][0-9]: ')")
+
+    def test_empty_complex_and_offset_filters_disable_the_decoder(self):
+        for xml in ('<prematch/>', '<prematch>^$</prematch>', '<prematch>^123|</prematch>',
+                    r'<prematch>^123|^\d+</prematch>', '<prematch type="pcre2">(x|y)</prematch>',
+                    '<prematch offset="after_parent">^123</prematch>'):
+            with self.subTest(xml=xml):
+                result = self._convert(xml + '<program_name>app</program_name>')
+                self.assertEqual(result.status, "needs_manual_work")
+                self.assertFalse(result.document["enabled"])
+                self.assertNotIn("check", result.document)
+                self.assertIn("<prematch>", result.reasons[0])
+
+    def test_normal_decoder_keeps_legacy_program_check_and_logpar(self):
+        result = self._convert('<program_name>svc</program_name><prematch>^user=</prematch>'
+                               r'<regex>^user=(\S+)</regex><order>user</order>')
+        self.assertEqual(result.status, "converted")
+        self.assertEqual(result.document["check"], "$process.name == 'svc'")
+        self.assertEqual(result.document["parse|message"], ['user=<user.name>'])
+
+
 if __name__ == "__main__":
     unittest.main()

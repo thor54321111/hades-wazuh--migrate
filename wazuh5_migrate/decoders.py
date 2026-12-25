@@ -49,6 +49,108 @@ NOTES_ONLY = {
 }
 
 _REGEX_META = set("\\^$.[]()*+?{}|")
+_PCRE2_LITERAL_ESCAPES = _REGEX_META | set("-/#")
+_OSREGEX_LITERAL_ESCAPES = set("$()\\|<")
+
+
+def _check_quote(text: str) -> str:
+    """Quote a literal for the Engine expression before escaping it for YAML."""
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _regex_char(char: str, fold_ascii: bool) -> str:
+    # The legacy matchers fold ASCII letters only. RE2's (?i) can also fold
+    # Unicode letters, so spell the ASCII pairs out instead.
+    if fold_ascii and char.isascii() and char.isalpha():
+        return "[%s%s]" % (char.lower(), char.upper())
+    return "\\" + char if char in _REGEX_META else char
+
+
+def _literal_check(pattern: str, dialect: str, field: str) -> Optional[str]:
+    """Build a native Engine check for anchored literals and fixed digit atoms.
+
+    Branches are ORed. Return None for anything outside that subset, even when
+    another branch was convertible. Dropping a branch changes which events match.
+    """
+    if dialect not in ("osregex", "osmatch", "pcre2") or any(ord(ch) < 32 for ch in pattern):
+        return None
+    escapes = (_OSREGEX_LITERAL_ESCAPES | {"d"}) if dialect == "osregex" else _PCRE2_LITERAL_ESCAPES
+    special = {
+        "pcre2": _REGEX_META,
+        "osregex": set("\\^$()*+"),
+        "osmatch": set("\\^$!"),
+    }[dialect]
+    branches: List[List[Tuple[str, bool]]] = [[]]
+    i = 0
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\":
+            i += 1
+            if dialect == "osmatch" or i >= len(pattern) or pattern[i] not in escapes:
+                return None
+            branches[-1].append((pattern[i], True))
+        elif char == "|":
+            branches.append([])
+        else:
+            branches[-1].append((char, False))
+        i += 1
+
+    terms: List[str] = []
+    for branch in branches:
+        starts = bool(branch and branch[0] == ("^", False))
+        ends = bool(branch and branch[-1] == ("$", False))
+        content = branch[int(starts):len(branch) - int(ends)]
+        if not content or any(char in special and not escaped for char, escaped in content):
+            return None
+        literal = "".join(char for char, _escaped in content)
+        fold_ascii = dialect != "pcre2" and any(ch.isascii() and ch.isalpha() for ch in literal)
+        has_digit_atom = dialect == "osregex" and ("d", True) in content
+        pcre2_end = dialect == "pcre2" and ends
+        if fold_ascii or pcre2_end or has_digit_atom:
+            # PCRE2's $ also matches immediately before a final newline, unlike RE2's $.
+            end = r"\n?$" if pcre2_end else "$" if ends else ""
+            body = "".join(
+                "[0-9]" if dialect == "osregex" and (char, escaped) == ("d", True)
+                else _regex_char(char, fold_ascii)
+                for char, escaped in content
+            )
+            expr = ("^" if starts else "") + body + end
+            term = "regex_match($%s, %s)" % (field, _check_quote(expr))
+        elif starts and ends:
+            term = "$%s == %s" % (field, _check_quote(literal))
+        else:
+            helper = "starts_with" if starts else "ends_with" if ends else "contains"
+            term = "%s($%s, %s)" % (helper, field, _check_quote(literal))
+        if term not in terms:
+            terms.append(term)
+    # The Engine parses a closing parenthesis inside a quoted argument, but
+    # the decoder schema's single-helper check does not. Its AND form does.
+    if len(terms) == 1 and terms[0].startswith(("regex_match(", "starts_with(", "ends_with(", "contains(")):
+        if ")" in terms[0][:-1]:
+            return "exists($%s) AND %s" % (field, terms[0])
+    return " OR ".join(terms)
+
+
+def _filter_check(decoder: Decoder4x, tag: str, default_type: str, field: str, problems: List[str]) -> Optional[str]:
+    parts = [(attrib, text) for child_tag, attrib, text in decoder.children if child_tag == tag]
+    if not parts:
+        return None
+    if any(attrib.get("offset") for attrib, _text in parts):
+        problems.append("<%s> uses an offset; write a 5.x check against the correct message segment by hand" % tag)
+        return None
+    # 4.x concatenates repeated tags and takes the type from the last one.
+    pattern = "".join(text for _attrib, text in parts)
+    dialect = parts[-1][0].get("type", default_type)
+    if tag == "program_name" and not pattern and dialect in ("osmatch", "pcre2"):
+        # Empty OS_Match and PCRE2 program-name patterns already accept any name.
+        return None
+    expr = _literal_check(pattern, dialect, field)
+    if expr is None:
+        problems.append(
+            "<%s> %r is outside the supported literal/anchor/alternation and fixed-digit subset for %s; "
+            "write its 5.x check by hand before enabling the decoder" % (tag, pattern, dialect)
+        )
+    return expr
 
 
 @dataclass
@@ -91,8 +193,14 @@ def parse_decoder_file(path: str, relative: str) -> List[Decoder4x]:
             if child.tag == "decoder":
                 name = (child.get("name") or "").strip()
                 decoder = Decoder4x(name=name, source=relative, line=find_line(raw, name))
+                filter_only = child.find("prematch") is not None and not any(
+                    (part.text or "").strip() for part in child.findall("regex")
+                )
                 for part in child:
-                    decoder.children.append((part.tag, dict(part.attrib), (part.text or "").strip()))
+                    text = part.text or ""
+                    if not (filter_only and part.tag in ("prematch", "program_name")):
+                        text = text.strip()
+                    decoder.children.append((part.tag, dict(part.attrib), text))
                 decoders.append(decoder)
             else:
                 walk(child)
@@ -320,14 +428,22 @@ class DecoderConverter:
         if targets:
             document["parents"] = targets
 
+        regex = decoder.first("regex")
         program_name = decoder.first("program_name")
-        if program_name:
+        if not regex and decoder.attribs("prematch"):
+            message_check = _filter_check(decoder, "prematch", "osregex", "message", problems)
+            program_check = _filter_check(decoder, "program_name", "osmatch", "process.name", problems)
+            if message_check and program_check:
+                document["check"] = "(%s) AND (%s)" % (program_check, message_check)
+            elif message_check and not problems:
+                document["check"] = message_check
+        elif program_name:
             document["check"] = "$process.name == '%s'" % program_name.replace("'", "")
 
         parse_lines: List[str] = []
         prematch = decoder.first("prematch")
         prefix = ""
-        if prematch:
+        if prematch and regex:
             cleaned = prematch[1:] if prematch.startswith("^") else prematch
             cleaned = cleaned.replace("\\", "")
             if any(char in cleaned for char in "<>?()[]|*+."):
@@ -338,7 +454,6 @@ class DecoderConverter:
             else:
                 prefix = cleaned
 
-        regex = decoder.first("regex")
         order = decoder.first("order")
         if regex:
             tokens = _tokenize_regex(regex)
